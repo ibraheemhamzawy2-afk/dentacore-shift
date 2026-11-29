@@ -187,6 +187,7 @@ const areaPair = (id, val, ph = 'مثال: مدينة نصر') => { const [t, g]
 const areaMatch = (area, gov, txt) => (!gov || norm(area).includes(norm(gov))) && (!txt || norm(area).includes(norm(txt)));
 document.addEventListener('input', e => { const id = e.target.dataset?.area; if (!id) return; const t = (document.getElementById(id + '-t')?.value || '').trim(), g = document.getElementById(id + '-g')?.value || ''; const h = document.getElementById(id); if (h) h.value = [t, g].filter(Boolean).join('، '); });
 document.addEventListener('change', e => { if (e.target.dataset?.area) e.target.dispatchEvent(new Event('input', { bubbles:true })); });
+const SOURCES = ['جروب دكاترة على فيسبوك','صفحة DentaCore على فيسبوك','إنستجرام','واتساب','زميل أو صاحب','إعلان ممول','الكلية أو الدفعة','شركة خامات أو معمل أو كورس','تيك توك','حاجة تانية'];
 const V = k => { const v = S.settings?.[k] ?? DEF[k]; return typeof v === 'number' ? v.toLocaleString('ar-EG') : esc(v); };
 const sec = (t, items) => `<section class="card stack"><h2>${t}</h2><ul style="margin:0;padding-inline-start:20px;display:flex;flex-direction:column;gap:6px">${items.map(i => `<li>${i}</li>`).join('')}</ul></section>`;
 const contactLine = () => `واتساب الدعم: <span dir="ltr">${esc(S.settings?.support_whatsapp || LEGAL.whatsapp)}</span> · الإيميل: <span dir="ltr">${esc(LEGAL.email)}</span>`;
@@ -450,7 +451,8 @@ function viewAuth(mode = 'login'){
           </div></div>
         <div><label for="f-name">الاسم بالكامل</label><input id="f-name" autocomplete="name" maxlength="80"></div>
         <div><label for="f-phone">الموبايل</label><input id="f-phone" inputmode="tel" autocomplete="tel" placeholder="01xxxxxxxxx"></div>
-        ${areaPair('f-area', '')}` : ''}
+        ${areaPair('f-area', '')}
+        <div><label for="f-src">عرفتنا منين؟</label><select id="f-src"><option value="">اختار</option>${SOURCES.map(x => `<option>${x}</option>`).join('')}</select></div>` : ''}
       <div><label for="f-email">الإيميل</label><input id="f-email" type="email" autocomplete="email" dir="ltr"></div>
       <div><label for="f-pass">كلمة السر</label><input id="f-pass" type="password" autocomplete="${mode === 'login' ? 'current-password' : 'new-password'}" dir="ltr" minlength="8"></div>
       ${mode === 'signup' ? `<label style="display:flex;gap:10px;align-items:flex-start;color:var(--ink);font-size:14px">
@@ -476,8 +478,9 @@ function viewAuth(mode = 'login'){
       if (full_name.length < 2) throw new Error('اكتب اسمك');
       if (!/^\+?[0-9]{8,15}$/.test(phone)) throw new Error('رقم الموبايل غير صحيح');
       if (password.length < 8) throw new Error('كلمة السر لازم تكون 8 حروف على الأقل');
+      if (!$('f-src').value) throw new Error('اختار عرفتنا منين');
       if (!$('f-terms').checked) throw new Error('لازم توافق على الشروط والسياسات الأول');
-      const r = must(await sb.auth.signUp({ email, password, options:{ data:{ role, full_name, phone, area, terms_version:LEGAL.version } } }));
+      const r = must(await sb.auth.signUp({ email, password, options:{ data:{ role, full_name, phone, area, source:$('f-src').value, terms_version:LEGAL.version } } }));
       if (!r.session) { toast('اتبعتلك رسالة تأكيد على الإيميل، افتحها وبعدين ادخل'); location.hash = '#/login'; }
     }
   });
@@ -1025,7 +1028,14 @@ async function viewAdmin(tab = 'verify'){
       hire_protect_months:'مدة عدم التجاوز في الشيفتات (شهور)', hold_hours:'مهلة التحويل (ساعات)', cancel_free_hours:'الإلغاء المجاني قبل (ساعات)',
       instapay_address:'عنوان إنستاباي (name@instapay)', instapay_link:'لينك الدفع بإنستاباي (يبدأ بـ https://)', wallet_number:'رقم المحفظة', facebook_url:'لينك صفحة الفيسبوك (https://)', instagram_url:'لينك الإنستجرام (https://)', support_whatsapp:'واتساب الدعم والتوثيق (01xxxxxxxxx)',
       rental_min_months:'أقل مدة عقد إيجار (شهور)', rental_commission_months:'عمولة الإيجار (كام شهر إيجار)', rental_tenant_pct:'نصيب المستأجر من عمولة الإيجار %', rental_protect_months:'عدم التجاوز في الإيجار (شهور)' };
-    box.innerHTML = `<div class="card stack">${st.map(x => `<div><label for="st-${x.key}">${esc(lbl[x.key] || x.key)}</label>
+    let srcHtml = '';
+    try {
+      const src = must(await sb.rpc('signup_sources', { p_days:30 })) || [];
+      const tot = {}; src.forEach(r => { tot[r.source] = tot[r.source] || { doctor:0, clinic:0 }; tot[r.source][r.role] = Number(r.n); });
+      const rows = Object.entries(tot).sort((a, b) => (b[1].doctor + b[1].clinic) - (a[1].doctor + a[1].clinic));
+      srcHtml = `<div class="card stack"><h3>عرفونا منين؟ (آخر ٣٠ يوم)</h3>${rows.length ? rows.map(([k, v]) => `<div class="between"><span>${esc(k)}</span><span class="muted">أطباء ${v.doctor} · عيادات ${v.clinic}</span></div>`).join('') : '<p class="muted">لسه مفيش تسجيلات.</p>'}</div>`;
+    } catch (e) { srcHtml = '<div class="card"><p class="muted">إحصائية «عرفونا منين» هتشتغل بعد تشغيل ملف 05_signup_source.sql</p></div>'; }
+    box.innerHTML = srcHtml + `<div class="card stack">${st.map(x => `<div><label for="st-${x.key}">${esc(lbl[x.key] || x.key)}</label>
       <input id="st-${x.key}" value="${esc(typeof x.value === 'string' ? x.value : JSON.stringify(x.value))}" dir="ltr"></div>`).join('')}
       <button class="btn" id="st-save">حفظ</button></div>`;
     $('st-save').onclick = e => run(e.target, async () => {
