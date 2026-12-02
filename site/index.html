@@ -796,10 +796,10 @@ async function viewProfile(){
     ${waVerifyBox('doctor', d.status, [`الاسم: د. ${p.full_name}`, `رقم القيد: ${d.syndicate_no || '—'}`])}
     <section class="card stack"><h2>حالاتي (قبل وبعد)</h2>
       <p class="muted" style="margin:0">بتظهر للعيادات. ما ترفعش صور فيها وش المريض أو اسمه، وخد موافقته.</p>
-      ${d.case_paths.length ? `<div class="thumbs">${d.case_paths.map(x => `<img src="${esc(mediaUrl(x))}" alt="حالة" loading="lazy">`).join('')}</div>` : ''}
-      <input id="p-cases" type="file" accept="image/*" multiple aria-label="رفع صور حالات">
+      ${photoEditor('p-cases', d.case_paths, 9)}
     </section>
     <button class="btn block" id="p-save">حفظ</button>`;
+  photoEditorBind('p-cases');
   $('p-save').onclick = e => run(e.target, async () => {
     const phone = $('p-phone').value.replace(/[^0-9+]/g,'');
     if (phone && !/^\+?[0-9]{8,15}$/.test(phone)) throw new Error('رقم الموبايل غير صحيح');
@@ -807,9 +807,9 @@ async function viewProfile(){
     must(await sb.from('contacts').upsert({ user_id:p.id, phone:phone || null, instapay:$('p-ip').value.trim() || null }));
     const upd = { syndicate_no:$('p-syn').value.trim() || null, grad_year:parseInt($('p-gy').value,10) || null,
       specialties:csv($('p-sp').value), bio:$('p-bio').value.trim() || null };
-    const files = [...$('p-cases').files].slice(0, 6);
-    if (files.length) { const ps = []; for (const f of files) ps.push(await upload('media', 'cases', f)); upd.case_paths = [...ps, ...d.case_paths].slice(0, 9); }
-    must(await sb.from('doctors').update(upd).eq('id', p.id));
+    const ph = await photoEditorSave('p-cases', 'cases');
+    if (ph.changed) upd.case_paths = ph.paths;
+    must(await sb.from('doctors').update(upd).eq('id', p.id)); photoCleanup(ph.removed);
     toast('اتحفظ'); viewProfile();
   });
 }
@@ -1229,8 +1229,77 @@ const xRate = r => r ? `⭐ ${r.avg} (${r.n})` : 'لسه مفيش تقييمات
 const xDoc = (p, t) => p ? `<button class="btn sec" data-doc="${esc(p)}" style="min-height:38px">${t}</button>` : '';
 const xWa = (phone, txt) => { const num = waNum(phone); return num ? `<a class="btn wa" style="min-height:38px" href="${esc(waHref(num, txt || ''))}" target="_blank" rel="noopener">${icon.wa} واتساب</a>` : ''; };
 const xBind = () => app.querySelectorAll('[data-doc]').forEach(b => b.onclick = () => run(b, () => openDoc(b.dataset.doc)));
-const xTabs = cur => `<div class="tabs" role="tablist">${[['#/x/shifts','الشيفتات'],['#/x/clinics','العيادات'],['#/x/doctors','الأطباء']].map(([h, t]) => `<a role="tab" class="tablink" href="${h}" aria-selected="${h === cur}">${t}</a>`).join('')}</div>`;
+const xTabs = cur => `<div class="tabs" role="tablist">${[['#/x/shifts','الشيفتات'],['#/x/clinics','العيادات'],['#/x/doctors','الأطباء'],['#/x/requests','طلبات التعديل']].map(([h, t]) => `<a role="tab" class="tablink" href="${h}" aria-selected="${h === cur}">${t}</a>`).join('')}</div>`;
 const xStatusSel = (id, v, any) => `<select id="${id}"><option value="">${any}</option>${[['verified','موثّق'],['pending','بيتراجع'],['rejected','مرفوض']].map(([k, t]) => `<option value="${k}" ${v === k ? 'selected' : ''}>${t}</option>`).join('')}</select>`;
+
+/* ---------- طلبات التعديل من الإدارة ---------- */
+const ER_KIND = { clinic:'بيانات العيادة', doctor:'ملفك', rental:'إعلان الإيجار' };
+const erWhere = r => r.target_kind === 'clinic' ? '#/clinic/edit' : r.target_kind === 'doctor' ? '#/profile' : `#/clinic/rental/${r.target_id}`;
+async function myEditRequests(){ return (await sb.from('edit_requests').select('*').eq('status', 'open').order('created_at')).data || []; }
+const erBanner = list => list.map(r => `<div class="notice stack" style="border-color:var(--gold)">
+    <strong>طلب تعديل من إدارة DentaCore Shift (${ER_KIND[r.target_kind]})</strong>
+    <div style="white-space:pre-wrap">${esc(r.message)}</div>
+    <div class="row"><a class="btn sec" style="min-height:38px" href="${erWhere(r)}">روح للتعديل</a>
+      <button class="btn" style="min-height:38px" data-erdone="${r.id}">عملت التعديل</button></div></div>`).join('');
+const erBind = after => app.querySelectorAll('[data-erdone]').forEach(b => b.onclick = () => run(b, async () => {
+  must(await sb.rpc('mark_edit_done', { p_id:b.dataset.erdone })); toast('اتبعت للإدارة، شكرًا'); after();
+}));
+
+async function erShow(after){
+  try { const list = await myEditRequests(); const m = app.querySelector('main'); if (!list.length || !m) return;
+    m.insertAdjacentHTML('afterbegin', erBanner(list)); erBind(after); } catch (e) {}
+}
+const ER_ST = { open:['مستني التعديل','warn'], done:['قال إنه عدّل','ok'], closed:['اتقفل',''] };
+async function xReqBox(kind, targetId, userId, phone, label){
+  const rs = must(await sb.from('edit_requests').select('*').eq('target_kind', kind).eq('target_id', targetId).order('created_at', { ascending:false }));
+  const k = `er-${kind}-${targetId}`;
+  return `<section class="card stack"><h2>طلبات التعديل</h2>
+    ${rs.map(r => `<div class="stack" style="border-top:1px solid #E6EAEF;padding-top:8px">
+      <div class="between"><span class="muted">${new Date(r.created_at).toLocaleDateString('ar-EG')}</span><span class="chip ${ER_ST[r.status][1]}">${ER_ST[r.status][0]}</span></div>
+      <div style="white-space:pre-wrap">${esc(r.message)}</div>
+      ${r.status === 'done' ? `<div class="row"><button class="btn sec" style="min-height:36px" data-ers="${r.id}|closed">تمام، اقفله</button><button class="btn bad" style="min-height:36px" data-ers="${r.id}|open">لسه، افتحه تاني</button></div>`
+        : r.status === 'open' ? `<button class="btn sec" style="min-height:36px" data-ers="${r.id}|closed">اقفله</button>` : ''}</div>`).join('') || '<p class="muted" style="margin:0">مفيش طلبات.</p>'}
+    <div><label for="${k}">اطلب تعديل في ${esc(label)}</label><textarea id="${k}" maxlength="600" placeholder="مثلًا: الصورة التانية فيها اسم العيادة، احذفها وارفع صورة للكرسي"></textarea></div>
+    <button class="btn" data-ernew="${kind}|${targetId}|${userId}|${esc(waNum(phone) || '')}">ابعت الطلب</button></section>`;
+}
+function xReqBind(after){
+  app.querySelectorAll('[data-ernew]').forEach(b => b.onclick = () => run(b, async () => {
+    const [kind, tid, uid, ph] = b.dataset.ernew.split('|'), msg = $(`er-${kind}-${tid}`).value.trim();
+    if (msg.length < 3) throw new Error('اكتب المطلوب تعديله');
+    must(await sb.from('edit_requests').insert({ user_id:uid, target_kind:kind, target_id:tid, message:msg }));
+    toast('الطلب اتسجّل وهيظهرله في صفحته');
+    if (ph) window.open(waHref(ph, `أهلًا يا دكتور، معاك إدارة DentaCore Shift 👋\nمحتاجين تعديل بسيط في ${ER_KIND[kind]}:\n${msg}\n\nتقدر تعدّله من صفحتك على المنصة، وبعدها دوس «عملت التعديل». شكرًا 🙏`), '_blank', 'noopener');
+    after();
+  }));
+  app.querySelectorAll('[data-ers]').forEach(b => b.onclick = () => run(b, async () => {
+    const [id, st] = b.dataset.ers.split('|');
+    must(await sb.from('edit_requests').update({ status:st, done_at:st === 'open' ? null : undefined }).eq('id', id)); after();
+  }));
+}
+const xPhotos = (paths, tag) => (paths || []).length ? `<div class="thumbs">${paths.map((p, i) => `<div class="ph"><img src="${esc(mediaUrl(p))}" alt="صورة" loading="lazy"><button type="button" aria-label="احذف الصورة" data-xdel="${tag}|${i}">×</button></div>`).join('')}</div>` : '';
+function xPhotoBind(map, after){
+  app.querySelectorAll('[data-xdel]').forEach(b => b.onclick = () => run(b, async () => {
+    const [tag, i] = b.dataset.xdel.split('|'), m = map[tag];
+    if (!confirm('تحذف الصورة دي؟ صاحب الحساب هيشوفها اتشالت.')) return;
+    const next = m.paths.filter((_, k) => k !== +i);
+    must(await sb.from(m.table).update({ [m.col]:next }).eq('id', m.id)); toast('الصورة اتحذفت'); after();
+  }));
+}
+
+async function viewXRequests(){
+  shell('<div class="spin">جاري التحميل…</div>', '#/x/shifts');
+  const rs = must(await sb.from('edit_requests').select('*').in('status', ['open', 'done']).order('created_at', { ascending:false }));
+  const n = await xNames(rs.map(r => r.user_id));
+  const link = r => r.target_kind === 'clinic' ? `#/x/clinic/${r.target_id}` : r.target_kind === 'doctor' ? `#/x/doctor/${r.target_id}` : null;
+  const clinicOf = {};
+  const rentIds = rs.filter(r => r.target_kind === 'rental').map(r => r.target_id);
+  if (rentIds.length) { const rents = must(await sb.from('rentals').select('id, owner_id').in('id', rentIds)); const cl = must(await sb.rpc('clinic_full')) || [];
+    rents.forEach(x => { const c = cl.find(c => c.owner_id === x.owner_id); if (c) clinicOf[x.id] = c.id; }); }
+  app.querySelector('main').innerHTML = `<h1>استعراض المنصة</h1>${xTabs('#/x/requests')}
+    ${rs.map(r => { const h = link(r) || (clinicOf[r.target_id] ? `#/x/clinic/${clinicOf[r.target_id]}` : '#/x/clinics'); return `<a class="card stack" href="${h}" style="text-decoration:none;color:inherit">
+      <div class="between"><strong>${esc(ER_KIND[r.target_kind])} · د. ${esc(n[r.user_id]?.full_name || '')}</strong><span class="chip ${ER_ST[r.status][1]}">${ER_ST[r.status][0]}</span></div>
+      <div class="muted" style="white-space:pre-wrap">${esc(r.message)}</div></a>`; }).join('') || '<div class="card muted">مفيش طلبات تعديل مفتوحة.</div>'}`;
+}
 
 async function viewXShifts(){
   shell('<div class="spin">جاري التحميل…</div>', '#/x/shifts');
@@ -1315,7 +1384,7 @@ async function viewXClinic(id){
     sb.from('clinic_private').select('*').eq('clinic_id', id).maybeSingle(),
     sb.from('shifts').select('*, bookings(id, doctor_id, status, amount_due, platform_fee)').eq('clinic_id', id).order('shift_date', { ascending:false }).limit(60),
     sb.from('reviews').select('*').eq('target_id', c.owner_id).order('created_at', { ascending:false }),
-    sb.from('rentals').select('id, title, monthly_rent, status').eq('owner_id', c.owner_id)]);
+    sb.from('rentals').select('id, title, monthly_rent, status, photo_paths').eq('owner_id', c.owner_id)]);
   const p = priv.data || {}, shifts = must(sh), rv = must(revs), rn = rents.data || [];
   const docIds = shifts.flatMap(s => (s.bookings || []).map(b => b.doctor_id));
   const n = await xNames([c.owner_id, ...docIds, ...rv.map(r => r.author_id)]), ct = await xContacts([c.owner_id]);
@@ -1323,7 +1392,7 @@ async function viewXClinic(id){
   const live = b => !['cancelled', 'expired'].includes(b.status);
   app.querySelector('main').innerHTML = `<a href="#/x/clinics">→ رجوع</a>
     <section class="card stack">
-      ${c.photo_paths?.length ? `<div class="thumbs">${c.photo_paths.slice(0, 4).map(ph => `<img src="${esc(mediaUrl(ph))}" alt="صورة العيادة" loading="lazy">`).join('')}</div>` : ''}
+      ${xPhotos(c.photo_paths, 'c')}
       <div class="between"><h1 style="font-size:20px">${esc(c.name)}</h1>${chip(c.status)}</div>
       <div class="muted">${esc(c.area)} · مسجّلة من ${new Date(c.created_at).toLocaleDateString('ar-EG')}</div>
       <div class="muted">${avg ? `⭐ ${avg} من 5 (${rv.length} تقييم)` : 'لسه مفيش تقييمات'}</div>
@@ -1341,10 +1410,13 @@ async function viewXClinic(id){
       <div class="between"><div><strong>${dateAr(s.shift_date)}</strong> <span class="muted">${timeAr(s.start_time)} – ${timeAr(s.end_time)}</span></div>${chip(s.status)}</div>
       <div class="muted">${priceText(s)} · ${modeText(s)}</div>
       ${b ? `<div class="muted">حجزه: د. ${esc(n[b.doctor_id]?.full_name || '')} · ${esc((statusLabel[b.status] || [b.status])[0])}</div>` : ''}</a>`; }).join('') || '<div class="card muted">لسه مانزّلتش شيفتات.</div>'}
-    ${rn.length ? `<h2>إيجار سنوي (${rn.length})</h2>${rn.map(r => `<div class="card between"><span>${esc(r.title)} · ${money(r.monthly_rent)} في الشهر</span>${chip(r.status)}</div>`).join('')}` : ''}
+    ${rn.length ? `<h2>إيجار سنوي (${rn.length})</h2>${rn.map(r => `<div class="card stack"><div class="between"><span>${esc(r.title)} · ${money(r.monthly_rent)} في الشهر</span>${chip(r.status)}</div>${xPhotos(r.photo_paths, 'r' + r.id)}</div>`).join('')}` : ''}
+    ${await xReqBox('clinic', c.id, c.owner_id, ct[c.owner_id]?.phone, 'بيانات العيادة وصورها')}
+    ${(await Promise.all(rn.map(r => xReqBox('rental', r.id, c.owner_id, ct[c.owner_id]?.phone, 'إعلان «' + r.title + '»')))).join('')}
     <h2>التقييمات (${rv.length})</h2>
     ${rv.map(r => `<div class="card stack"><div class="between"><span>د. ${esc(n[r.author_id]?.full_name || '')}</span><span>${'⭐'.repeat(r.rating)}</span></div>${r.comment ? `<div class="muted">${esc(r.comment)}</div>` : ''}</div>`).join('') || '<div class="card muted">لسه مفيش تقييمات.</div>'}`;
-  xBind();
+  xBind(); xReqBind(() => viewXClinic(id));
+  xPhotoBind({ c:{ table:'clinics', col:'photo_paths', id:c.id, paths:c.photo_paths || [] }, ...Object.fromEntries(rn.map(r => ['r' + r.id, { table:'rentals', col:'photo_paths', id:r.id, paths:r.photo_paths || [] }])) }, () => viewXClinic(id));
 }
 
 async function viewXDoctors(){
@@ -1397,6 +1469,8 @@ async function viewXDoctor(id){
       ${d.reject_reason ? `<div class="notice">سبب الرفض: ${esc(d.reject_reason)}</div>` : ''}
       <div class="muted" dir="ltr" style="text-align:right">${esc(ct[id]?.phone || 'مفيش رقم')}</div>
       <div class="row">${xWa(ct[id]?.phone)}${xDoc(d.card_path, 'الكارنيه')}${xDoc(d.cert_path, 'الشهادة')}</div></section>
+    ${d.case_paths?.length ? `<section class="card stack"><h2>صور الحالات</h2>${xPhotos(d.case_paths, 'd')}</section>` : ''}
+    ${await xReqBox('doctor', id, id, ct[id]?.phone, 'ملف الطبيب')}
     <h2>الحجوزات (${bk.length})</h2>
     ${bk.map(b => { const s = b.shifts || {}; return `<div class="card stack">
       <div class="between"><a href="#/x/clinic/${s.clinic_id}"><strong>${esc(cn[s.clinic_id] || 'عيادة')}</strong></a>${chip(b.status)}</div>
@@ -1406,7 +1480,8 @@ async function viewXDoctor(id){
     ${hs.length ? `<h2>التعامل المباشر (${hs.length})</h2>${hs.map(h => `<div class="card between"><span>${esc(cn[h.clinic_id] || 'عيادة')} · ${money(h.amount_due)}</span>${chip(h.status)}</div>`).join('')}` : ''}
     <h2>التقييمات (${rv.length})</h2>
     ${rv.map(r => `<div class="card stack"><div class="between"><span>${esc(n[r.author_id]?.full_name || '')}</span><span>${'⭐'.repeat(r.rating)}</span></div>${r.comment ? `<div class="muted">${esc(r.comment)}</div>` : ''}</div>`).join('') || '<div class="card muted">لسه مفيش تقييمات.</div>'}`;
-  xBind();
+  xBind(); xReqBind(() => viewXDoctor(id));
+  xPhotoBind({ d:{ table:'doctors', col:'case_paths', id, paths:d.case_paths || [] } }, () => viewXDoctor(id));
 }
 
 async function viewRentals(){
@@ -1642,11 +1717,14 @@ async function route(){
       if (p1 === 'x' && p2 === 'clinic' && p3) return await viewXClinic(p3);
       if (p1 === 'x' && p2 === 'doctors') return await viewXDoctors();
       if (p1 === 'x' && p2 === 'doctor' && p3) return await viewXDoctor(p3);
+      if (p1 === 'x' && p2 === 'requests') return await viewXRequests();
       return await viewAdmin();
     }
   } catch(e) { toast(errMsg(e)); console.error(e); }
 }
-window.addEventListener('hashchange', route);
+const ER_PAGES = ['#/', '#/clinic', '#/clinic/edit', '#/clinic/rentals', '#/profile', '#/shifts'];
+const routeER = async () => { await route(); const h = location.hash || '#/'; if (S.session && ER_PAGES.includes(h)) erShow(() => routeER()); };
+window.addEventListener('hashchange', routeER);
 document.addEventListener('click', e => { const c = e.target.closest('[data-copy]'); if (!c) return;
   (navigator.clipboard ? navigator.clipboard.writeText(c.dataset.copy) : Promise.reject()).then(() => toast('اتنسخ ✓'), () => prompt('انسخ من هنا:', c.dataset.copy)); });
 
@@ -1655,10 +1733,10 @@ if (configured) {
     const changed = (S.session?.user?.id) !== (session?.user?.id);
     S.session = session;
     if (ev === 'PASSWORD_RECOVERY') { location.hash = '#/reset'; return; }
-    if (changed) { S.me = null; route(); }
+    if (changed) { S.me = null; routeER(); }
   });
   sb.rpc('public_links').then(({ data }) => { if (data) { S.links = data; const f = document.querySelector('footer'); if (f) f.outerHTML = legalLinks(); } });
-  sb.auth.getSession().then(({ data }) => { S.session = data.session; route(); });
+  sb.auth.getSession().then(({ data }) => { S.session = data.session; routeER(); });
 } else route();
 
 if ('serviceWorker' in navigator) window.addEventListener('load', () => navigator.serviceWorker.register('sw.js').catch(() => {}));
