@@ -68,6 +68,8 @@ nav.bottom a{display:flex;flex-direction:column;align-items:center;justify-conte
 nav.bottom a[aria-current="page"]{color:var(--ink);font-weight:700;box-shadow:inset 0 3px 0 var(--gold)}
 .thumbs{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px}
 .thumbs img{width:100%;height:90px;object-fit:cover;border-radius:10px;background:#E6EAEF}
+.ph{position:relative}.ph button{position:absolute;top:4px;left:4px;width:28px;height:28px;min-height:28px;border-radius:50%;border:none;background:rgba(11,21,38,.8);color:#fff;font-size:16px;line-height:1;cursor:pointer}
+.ph .new{position:absolute;bottom:4px;right:4px;background:var(--gold);color:var(--ink);font-size:11px;border-radius:8px;padding:1px 6px}
 .notice{border-radius:12px;padding:10px 12px;font-size:14px;background:var(--warn-l);color:var(--warn)}
 .notice.ok{background:var(--accent-l);color:var(--accent-d)}
 #toast{position:fixed;bottom:84px;left:50%;transform:translateX(-50%);background:var(--ink);color:#fff;padding:10px 16px;border-radius:12px;font-size:14px;display:none;z-index:9;max-width:90%}
@@ -146,6 +148,37 @@ async function compress(file, max = 1600){
   c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
   return await new Promise(res => c.toBlob(res, 'image/jpeg', 0.8));
 }
+/* محرر صور: عرض الحالية مع زرار حذف، وإضافة صور جديدة بمعاينة قبل الحفظ */
+const PE = {};
+function photoEditor(id, paths, max){
+  PE[id] = { keep:[...(paths || [])], add:[], removed:[], max };
+  return `<div id="${id}-grid" class="thumbs"></div><p class="muted" id="${id}-cnt" style="margin:0"></p>
+    <label class="btn sec" style="min-height:40px;cursor:pointer">إضافة صور<input id="${id}" type="file" accept="image/*" multiple hidden></label>`;
+}
+function photoEditorBind(id){
+  const st = PE[id], grid = $(id + '-grid');
+  const draw = () => {
+    grid.innerHTML = st.keep.map((p, i) => `<div class="ph"><img src="${esc(mediaUrl(p))}" alt="صورة" loading="lazy"><button type="button" aria-label="احذف الصورة" data-k="${i}">×</button></div>`).join('')
+      + st.add.map((f, i) => `<div class="ph"><img src="${esc(f.url)}" alt="صورة جديدة"><span class="new">جديدة</span><button type="button" aria-label="شيل الصورة" data-a="${i}">×</button></div>`).join('');
+    $(id + '-cnt').textContent = `${st.keep.length + st.add.length} من ${st.max} صور${st.removed.length || st.add.length ? ' · التغييرات بتتحفظ لما تدوس حفظ' : ''}`;
+    grid.querySelectorAll('[data-k]').forEach(b => b.onclick = () => { st.removed.push(...st.keep.splice(+b.dataset.k, 1)); draw(); });
+    grid.querySelectorAll('[data-a]').forEach(b => b.onclick = () => { URL.revokeObjectURL(st.add[+b.dataset.a].url); st.add.splice(+b.dataset.a, 1); draw(); });
+  };
+  $(id).onchange = () => {
+    const room = st.max - st.keep.length - st.add.length, fs = [...$(id).files];
+    if (fs.length > room) toast(`الحد الأقصى ${st.max} صور، اتضاف ${Math.max(room, 0)} بس`);
+    fs.slice(0, Math.max(room, 0)).forEach(f => st.add.push({ file:f, url:URL.createObjectURL(f) }));
+    $(id).value = ''; draw();
+  };
+  draw();
+}
+async function photoEditorSave(id, folder){
+  const st = PE[id], up = [];
+  for (const a of st.add) up.push(await upload('media', folder, a.file));
+  return { paths:[...st.keep, ...up].slice(0, st.max), changed:up.length > 0 || st.removed.length > 0, removed:st.removed };
+}
+const photoCleanup = paths => { const mine = (paths || []).filter(p => p.startsWith(S.session.user.id + '/')); if (mine.length) sb.storage.from('media').remove(mine).catch(() => {}); };
+
 async function upload(bucket, folder, file){
   if (!file) return null;
   if (file.size > 10 * 1024 * 1024) throw new Error('الملف كبير جدًا');
@@ -799,17 +832,17 @@ async function viewClinicEdit(){
     </section>
     ${c ? waVerifyBox('clinic', c.status, [`العيادة: ${c.name} — ${c.area}`, `صاحبها: د. ${S.me.full_name}`]) : '<div class="notice">احفظ بيانات العيادة الأول، وبعدها هيظهرلك زرار تبعت منه تسجيل النقابة أو الترخيص على واتساب.</div>'}
     <section class="card stack"><h2>صور العيادة</h2><p class="muted" style="margin:0">الصور بتظهر للأطباء قبل الحجز، فما ترفعش صور فيها اسم العيادة أو اللافتة.</p>
-      ${c?.photo_paths?.length ? `<div class="thumbs">${c.photo_paths.map(x => `<img src="${esc(mediaUrl(x))}" alt="صورة العيادة" loading="lazy">`).join('')}</div>` : ''}
-      <div><label for="c-ph">صور العيادة والكرسي</label><input id="c-ph" type="file" accept="image/*" multiple></div>
+      ${photoEditor('c-ph', c?.photo_paths, 6)}
     </section>
     <button class="btn block" id="c-save">حفظ</button>`;
+  photoEditorBind('c-ph');
   $('c-save').onclick = e => run(e.target, async () => {
     const row = { name:$('c-name').value.trim(), area:$('c-area').value.trim(), equipment:csv($('c-eq').value) };
     if (row.name.length < 2 || row.area.length < 2) throw new Error('اكتب اسم العيادة والمنطقة');
-    const files = [...$('c-ph').files].slice(0, 6);
-    if (files.length) { const ps = []; for (const f of files) ps.push(await upload('media', 'clinic', f)); row.photo_paths = [...ps, ...(c?.photo_paths || [])].slice(0, 6); }
+    const ph = await photoEditorSave('c-ph', 'clinic');
+    if (ph.changed) row.photo_paths = ph.paths;
     let cid = c?.id;
-    if (c) must(await sb.from('clinics').update(row).eq('id', c.id));
+    if (c) { must(await sb.from('clinics').update(row).eq('id', c.id)); photoCleanup(ph.removed); }
     else cid = must(await sb.from('clinics').insert({ ...row, owner_id:S.me.id }).select('id').single()).id;
     must(await sb.from('clinic_private').upsert({ clinic_id:cid, address:$('c-addr').value.trim() || null, map_link:$('c-map').value.trim() || null }));
     must(await sb.from('contacts').upsert({ user_id:S.me.id, phone:S.contact.phone || null, instapay:$('c-ip').value.trim() || null }));
@@ -1485,13 +1518,13 @@ async function viewRentalEdit(id){
       <div><label for="e-ad">العنوان بالتفصيل</label><input id="e-ad" maxlength="300" value="${esc(pv.address || '')}"></div>
       <div><label for="e-mp">لينك جوجل ماب</label><input id="e-mp" dir="ltr" maxlength="300" value="${esc(pv.map_link || '')}"></div></section>
     <section class="card stack"><h2>الصور</h2>
-      ${r?.photo_paths?.length ? `<div class="thumbs">${r.photo_paths.map(x => `<img src="${esc(mediaUrl(x))}" alt="" loading="lazy">`).join('')}</div>` : ''}
-      <input id="e-ph" type="file" accept="image/*" multiple aria-label="صور العيادة"></section>
+      ${photoEditor('e-ph', r?.photo_paths, 8)}</section>
     <section class="card stack"><h2>العمولة</h2>
       <p style="margin:0">عمولتنا ${monthsTxt(DV('rental_commission_months'))}، وبتستحق يوم إمضاء العقد بس. بتدفع منها ${(100 - DV('rental_tenant_pct')).toLocaleString('ar-EG')}%، والمستأجر بيدفع الباقي.</p>
       ${r ? '' : `<label style="display:flex;gap:10px;align-items:flex-start;color:var(--ink);font-size:14px"><input type="checkbox" id="e-ok" style="width:22px;min-height:22px;margin-top:2px;flex:none">
         <span>موافق على <a href="#/rental-terms" target="_blank">شروط الإيجار السنوي</a>، وإن كل التواصل مع المستأجرين يكون عن طريق DentaCore Shift لحد الإمضاء.</span></label>`}</section>
     <button class="btn block" id="e-save">${r ? 'حفظ' : 'ابعت الإعلان للمراجعة'}</button>`;
+  photoEditorBind('e-ph');
   $('e-save').onclick = e => run(e.target, async () => {
     if (!r && !$('e-ok').checked) throw new Error('لازم توافق على شروط الإيجار السنوي');
     const num = v => { const n = parseInt(v, 10); return Number.isFinite(n) ? n : null; };
@@ -1501,10 +1534,10 @@ async function viewRentalEdit(id){
     if (row.title.length < 3 || row.area.length < 2) throw new Error('اكتب عنوان الإعلان والمنطقة');
     if (!(row.monthly_rent >= 500)) throw new Error('اكتب الإيجار الشهري');
     if (row.min_months < minM) throw new Error(`أقل مدة للعقد ${minM} شهر`);
-    const files = [...$('e-ph').files].slice(0, 8);
-    if (files.length) { const ps = []; for (const f of files) ps.push(await upload('media', 'rentals', f)); row.photo_paths = [...ps, ...(r?.photo_paths || [])].slice(0, 8); }
+    const ph = await photoEditorSave('e-ph', 'rentals');
+    if (ph.changed) row.photo_paths = ph.paths;
     let rid = r?.id;
-    if (r) must(await sb.from('rentals').update(row).eq('id', r.id));
+    if (r) { must(await sb.from('rentals').update(row).eq('id', r.id)); photoCleanup(ph.removed); }
     else rid = must(await sb.from('rentals').insert({ ...row, owner_id:S.me.id }).select('id').single()).id;
     must(await sb.from('rental_private').upsert({ rental_id:rid, address:$('e-ad').value.trim() || null, map_link:$('e-mp').value.trim() || null }));
     toast(r ? 'اتحفظ' : 'الإعلان اتبعت للمراجعة'); location.hash = '#/clinic/rentals';
