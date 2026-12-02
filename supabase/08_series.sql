@@ -49,10 +49,11 @@ begin
   if new.mode = 'fixed' then new.price := v_full; new.base_price := v_full; else new.base_price := null; end if;
   return new;
 end $$;
-select set_config('app.rpc', 'on', false);
-update shifts set price = base_price where bundle_id is not null and base_price is not null and price <> base_price
+do $$ begin
+  perform set_config('app.rpc', 'on', true);
+  update shifts set price = base_price where bundle_id is not null and base_price is not null and price <> base_price
   and status in ('open', 'cancelled');
-select set_config('app.rpc', '', false);
+end $$;
 
 -- العمولة في السعر الثابت بتتحسب على المبلغ اللي الدكتور دفعه فعلًا (بعد الخصم)
 create or replace function public.calc_fee(p_booking uuid, p_revenue int)
