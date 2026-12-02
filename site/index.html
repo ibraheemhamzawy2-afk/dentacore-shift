@@ -129,8 +129,11 @@ const statusLabel = {
   viewing:['معاينة','warn'], negotiating:['تفاوض','warn'], signed:['اتمضى العقد','ok'], lost:['اتقفل','bad']
 };
 const chip = s => { const [t,c] = statusLabel[s] || [s,'']; return `<span class="chip ${c}">${esc(t)}</span>`; };
-const priceText = s => s.mode === 'fixed' ? money(s.price) : `${Number(s.percent).toLocaleString('ar-EG')}% من الدخل`;
-const modeText = s => s.mode === 'fixed' ? 'سعر ثابت للشيفت' : `بالنسبة · حد أدنى ${money(s.min_guarantee)}`;
+const shiftHrs = s => { const [a, b] = [s.start_time, s.end_time].map(t => { const [h, m] = String(t).split(':').map(Number); return h + m / 60; }); return Math.round((b - a) * 10) / 10; };
+const hrsAr = n => n === 2 ? 'ساعتين' : `${Number(n).toLocaleString('ar-EG')} ساعات`;
+const priceText = s => s.mode !== 'fixed' ? `${Number(s.percent).toLocaleString('ar-EG')}% من الدخل` : s.unit === 'hours' && s.hourly_rate ? `${money(s.hourly_rate)} / الساعة` : money(s.price);
+const modeText = s => { const h = hrsAr(shiftHrs(s)), was = s.base_price && s.base_price > s.price ? ` بدل ${money(s.base_price)}` : '';
+  return s.unit === 'hours' ? `بالساعات · ${h} · الإجمالي ${money(s.price)}${was}` : s.mode === 'fixed' ? `شيفت ${h} · سعر ثابت${was}` : `شيفت ${h} · بالنسبة · حد أدنى ${money(s.min_guarantee)}`; };
 const mediaUrl = p => sb.storage.from('media').getPublicUrl(p).data.publicUrl;
 const csv = v => (v || '').split(/[،,]/).map(x => x.trim()).filter(Boolean).slice(0, 15);
 
@@ -320,6 +323,10 @@ function legalBody(kind){
       `قبل الشيفت بـ ${H} ساعة أو أكتر: بيرجعله المبلغ كامل.`,
       `قبل الشيفت بأقل من ${H} ساعة، أو ما حضرش: مش بيرجعله حاجة. المبلغ بيروح للعيادة تعويض، بعد خصم عمولة المنصة.`,
       'الحجز اللي لسه مستني التحويل بيتلغي من غير أي رسوم.']),
+    sec('الباقات', [
+      'الباقة بتتحجز كلها مرة واحدة بتحويل واحد، بالسعر بعد الخصم.',
+      'لو الطبيب لغى قبل ما التحويل يتأكد، حجز الباقة كلها بيتلغي.',
+      `بعد تأكيد التحويل، كل شيفت في الباقة بيتعامل لوحده بنفس قواعد الإلغاء اللي فوق، وعلى أساس سعره بعد الخصم.`]),
     sec('لو العيادة لغت أو حصلت مشكلة فيها', [
       'العيادة لغت حجز مؤكد في أي وقت: بيرجع للطبيب المبلغ كامل.',
       'تكرار الإلغاء من العيادة بيأثر على تقييمها، وممكن يوقف حسابها.',
@@ -351,6 +358,7 @@ function legalBody(kind){
       'الطلب والدفع بيتعملوا من زرار «التعامل المباشر» في تفاصيل الحجز.',
       'لو اتضح إن العيادة اتعاملت مع الطبيب مباشرة من غير ما تدفع عمولة التعريف، بتستحق عليها العمولة كاملة من غير خصم، ومن حق المنصة توقف حسابها.']),
     sec('٥. الإلغاء والجودة', [
+      'العيادة تقدر تعرض الشيفت بالساعات (ساعتين أو 3) أو كشيفت (4 أو 5 أو 6 ساعات)، أو كباقة شيفتات بخصم. وتقدر تعدّل الشيفت أو توقفه مؤقتًا أو تلغيه طول ما محدش حجزه. الباقة مينفعش يتعدّل سعرها أو مواعيدها بعد ما تتعرض، لكن ينفع توقفها أو تلغيها.',
       'لو العيادة لغت حجز مؤكد، الطبيب بياخد فلوسه كاملة. ولو اتكرر الإلغاء 3 مرات في نفس الشهر، ممكن حساب العيادة يتوقف.',
       'العيادة بتحتفظ بسجل للتعقيم. ولو طبيب اشتكى من التجهيزات أو التعقيم واتأكدنا إن الشكوى صحيحة، الطبيب بياخد فلوسه كاملة.']),
     sec('٦. المدة والإنهاء', [
@@ -508,9 +516,14 @@ async function viewShifts(){
   let q = sb.from('shifts').select('*, clinics(id, area, equipment, photo_paths)').eq('status','open')
     .order('shift_date').order('start_time').limit(60);
   if (f.mode) q = q.eq('mode', f.mode);
+  if (f.unit) q = q.eq('unit', f.unit);
   if (f.date) q = q.eq('shift_date', f.date);
-  let rows = must(await q);
-  rows = rows.filter(s => areaMatch(s.clinics?.area, f.gov, f.area));
+  let all = must(await q);
+  all = all.filter(s => areaMatch(s.clinics?.area, f.gov, f.area));
+  const rows = all.filter(s => !s.bundle_id);
+  const groups = {}; all.filter(s => s.bundle_id).forEach(s => (groups[s.bundle_id] = groups[s.bundle_id] || []).push(s));
+  const bids = Object.keys(groups);
+  const bundles = bids.length ? Object.fromEntries(must(await sb.from('bundles').select('*').in('id', bids)).map(x => [x.id, x])) : {};
   const d = S.doctor;
   app.querySelector('main').innerHTML = `
     <div><p class="muted" style="margin:0">أهلًا د. ${esc(S.me.full_name)}</p><h1>شيفتات متاحة</h1></div>
@@ -521,11 +534,21 @@ async function viewShifts(){
         <div><label for="fa">المنطقة</label><input id="fa" value="${esc(f.area || '')}" placeholder="أي منطقة"></div>
       </div>
       <div><label for="fd">اليوم</label><input id="fd" type="date" value="${esc(f.date || '')}"></div>
+      <div class="grid2"><div><label for="fu">نوع العرض</label><select id="fu"><option value="">الكل</option>
+        <option value="shift" ${f.unit === 'shift' ? 'selected' : ''}>شيفت (٤–٦ ساعات)</option>
+        <option value="hours" ${f.unit === 'hours' ? 'selected' : ''}>بالساعات (٢–٣ ساعات)</option></select></div>
       <div><label for="fm">طريقة الدفع</label><select id="fm"><option value="">الكل</option>
         <option value="fixed" ${f.mode === 'fixed' ? 'selected' : ''}>سعر ثابت</option>
-        <option value="percent" ${f.mode === 'percent' ? 'selected' : ''}>نسبة من الدخل</option></select></div>
+        <option value="percent" ${f.mode === 'percent' ? 'selected' : ''}>نسبة من الدخل</option></select></div></div>
       <button class="btn sec" id="apply">بحث</button>
     </div>
+    ${bids.map(id => { const g = groups[id], bn = bundles[id] || {}, tot = g.reduce((a, x) => a + x.price, 0), was = g.reduce((a, x) => a + (x.base_price || x.price), 0); return `
+      <article class="card stack" style="border-color:var(--gold)">
+        <div class="between"><div><strong>باقة: ${esc(bn.title || 'شيفتات')}</strong><div class="muted">عيادة في ${esc(g[0].clinics?.area)} · ${g.length} شيفتات · من ${dateAr(g[0].shift_date)}</div></div>
+          ${bn.discount_pct ? `<span class="chip ok">خصم ${bn.discount_pct}%</span>` : ''}</div>
+        <div class="between"><div><div class="price">${money(tot)}</div><div class="muted">${was > tot ? `بدل ${money(was)} · ` : ''}للباقة كلها</div></div>
+          <a class="btn" href="#/bundle/${id}">التفاصيل</a></div>
+      </article>`; }).join('')}
     ${rows.length ? rows.map(s => `
       <article class="card stack">
         <div class="between"><div><strong>عيادة في ${esc(s.clinics?.area)}</strong>
@@ -534,8 +557,8 @@ async function viewShifts(){
         <div class="row">${(s.includes.length ? s.includes : s.clinics?.equipment || []).slice(0,5).map(t => `<span class="chip">${esc(t)}</span>`).join('')}</div>
         <div class="between"><div><div class="price">${priceText(s)}</div><div class="muted">${modeText(s)}</div></div>
           <a class="btn" href="#/shift/${s.id}">التفاصيل</a></div>
-      </article>`).join('') : '<div class="card muted">مفيش شيفتات بالبحث ده دلوقتي. جرّب يوم أو منطقة تانية.</div>'}`;
-  $('apply').onclick = () => { sessionStorage.setItem('flt', JSON.stringify({ gov:$('fg').value, area:$('fa').value.trim(), date:$('fd').value, mode:$('fm').value })); viewShifts(); };
+      </article>`).join('') : bids.length ? '' : '<div class="card muted">مفيش شيفتات بالبحث ده دلوقتي. جرّب يوم أو منطقة تانية.</div>'}`;
+  $('apply').onclick = () => { sessionStorage.setItem('flt', JSON.stringify({ gov:$('fg').value, area:$('fa').value.trim(), date:$('fd').value, mode:$('fm').value, unit:$('fu').value })); viewShifts(); };
 }
 
 async function viewShift(id){
@@ -567,6 +590,34 @@ async function viewShift(id){
   $('book').onclick = e => run(e.target, async () => {
     const bid = must(await sb.rpc('book_shift', { p_shift: id }));
     toast('اتحجزلك الشيفت مؤقتًا، كمّل التحويل'); location.hash = '#/booking/' + bid;
+  });
+}
+
+async function viewBundle(id){
+  shell('<div class="spin">جاري التحميل…</div>', '#/shifts');
+  const bn = (await sb.from('bundles').select('*').eq('id', id).maybeSingle()).data;
+  const g = must(await sb.from('shifts').select('*, clinics(id, area, equipment, photo_paths, owner_id)').eq('bundle_id', id).order('shift_date').order('start_time'));
+  if (!bn || !g.length) { app.querySelector('main').innerHTML = '<a href="#/shifts">→ رجوع</a><div class="card">الباقة دي مش متاحة دلوقتي.</div>'; return; }
+  const c = g[0].clinics, tot = g.reduce((a, x) => a + x.price, 0), was = g.reduce((a, x) => a + (x.base_price || x.price), 0);
+  const revs = (await sb.from('reviews').select('rating').eq('target_id', c.owner_id)).data || [];
+  const avg = revs.length ? (revs.reduce((a, r) => a + r.rating, 0) / revs.length).toFixed(1) : null;
+  const inc = g[0].includes?.length ? g[0].includes : c.equipment;
+  app.querySelector('main').innerHTML = `<a href="#/shifts">→ رجوع</a>
+    <section class="card stack">
+      ${c.photo_paths?.length ? `<div class="thumbs">${c.photo_paths.slice(0, 3).map(p => `<img src="${esc(mediaUrl(p))}" alt="صورة العيادة" loading="lazy">`).join('')}</div>` : ''}
+      <div class="between"><h1 style="font-size:18px">باقة: ${esc(bn.title)}</h1>${bn.discount_pct ? `<span class="chip ok">خصم ${bn.discount_pct}%</span>` : ''}</div>
+      <div class="muted">عيادة موثّقة في ${esc(c.area)} · ${avg ? `تقييم الأطباء: ${avg} من 5 (${revs.length})` : 'لسه مفيش تقييمات'}</div></section>
+    <section class="card stack"><h2>الشيفتات (${g.length})</h2>
+      ${g.map(s => `<div class="between"><span>${dateAr(s.shift_date)} · ${timeAr(s.start_time)} – ${timeAr(s.end_time)}</span><strong>${money(s.price)}</strong></div>`).join('')}</section>
+    <section class="card"><h2>الشيفت يشمل</h2><div class="row">${(inc || []).map(t => `<span class="chip">${esc(t)}</span>`).join('') || '<span class="muted">مش محدد</span>'}</div>
+      ${g[0].notes ? `<p class="muted">${esc(g[0].notes)}</p>` : ''}</section>
+    <section class="card stack"><h2>الدفع</h2>
+      <div class="price">${money(tot)}</div><div class="muted">${was > tot ? `بدل ${money(was)} · ` : ''}للباقة كلها، تحويل واحد</div>
+      <p class="muted" style="margin:0">بتحجز الشيفتات دي كلها مرة واحدة. اسم العيادة بيظهرلك بعد تأكيد التحويل، وفريق DentaCore Shift بيبعتلك اللوكيشن على واتساب.</p>
+      <button class="btn block" id="bbook" ${S.doctor.status !== 'verified' ? 'disabled' : ''}>${S.doctor.status !== 'verified' ? 'الحجز بعد توثيق ملفك' : 'احجز الباقة'}</button></section>`;
+  $('bbook').onclick = e => run(e.target, async () => {
+    const bid = must(await sb.rpc('book_bundle', { p_bundle:id }));
+    toast('اتحجزتلك الباقة مؤقتًا، كمّل التحويل'); location.hash = '#/booking/' + bid;
   });
 }
 
@@ -612,7 +663,10 @@ async function viewBooking(id){
     <section class="card stack"><div class="between"><strong>${clinicLabel(cn, s.clinics)}</strong>${chip(b.status)}</div>
       <div class="muted">${dateAr(s.shift_date)} · ${timeAr(s.start_time)} – ${timeAr(s.end_time)}</div>
       <div><span class="price">${priceText(s)}</span> <span class="muted">${modeText(s)}</span></div></section>`;
-  if (b.status === 'pending_payment') body += `<div class="notice">لازم تحوّل قبل ${dtAr(b.hold_expires_at)}، وإلا الحجز بيتلغي لوحده.</div>` + payBox(b.amount_due, 'p', b.admin_note);
+  const grp = b.bundle_id ? must(await sb.from('bookings').select('id, status, amount_due, shifts(shift_date, start_time, end_time)').eq('bundle_id', b.bundle_id).eq('doctor_id', b.doctor_id).order('created_at')) : [];
+  if (grp.length) body += `<section class="card stack"><h2>الباقة (${grp.length} شيفتات)</h2>${grp.map(x => `<a class="between" href="#/booking/${x.id}" style="color:inherit"><span>${dateAr(x.shifts.shift_date)} · ${timeAr(x.shifts.start_time)}</span>${chip(x.status)}</a>`).join('')}</section>`;
+  const payAmt = b.bundle_id ? grp.filter(x => x.status === 'pending_payment').reduce((a, x) => a + x.amount_due, 0) : b.amount_due;
+  if (b.status === 'pending_payment') body += `<div class="notice">لازم تحوّل قبل ${dtAr(b.hold_expires_at)}، وإلا الحجز بيتلغي لوحده.${b.bundle_id ? ' التحويل ده واحد لكل شيفتات الباقة.' : ''}</div>` + payBox(payAmt, 'p', b.admin_note);
   if (b.status === 'payment_review') body += `<div class="card notice ok">استلمنا رقم العملية وبنراجعه. هيوصلك التأكيد هنا.</div>`;
   if (['confirmed','settlement_due','settlement_review'].includes(b.status)) {
     const swa = waNum(S.settings?.support_whatsapp);
@@ -660,7 +714,8 @@ async function viewBooking(id){
   $('cancel')?.addEventListener('click', e => run(e.target, async () => {
     const hrs = (new Date(`${s.shift_date}T${s.start_time}+02:00`) - new Date()) / 36e5;
     const free = Number(S.settings.cancel_free_hours ?? 24);
-    const msg = b.status === 'pending_payment' ? 'تلغي الحجز؟ مفيش أي رسوم.'
+    const msg = b.bundle_id && ['pending_payment','payment_review'].includes(b.status) ? 'إلغاء أي شيفت قبل تأكيد التحويل بيلغي حجز الباقة كلها. تلغي؟'
+      : b.status === 'pending_payment' ? 'تلغي الحجز؟ مفيش أي رسوم.'
       : hrs >= free ? `تلغي الحجز؟ هيرجعلك ${money(b.amount_due)} خلال 3 أيام عمل.`
       : `الشيفت فاضل عليه أقل من ${free} ساعة، فالمبلغ (${money(b.amount_due)}) مش هيرجع وهيتحوّل للعيادة تعويض. تلغي برضه؟`;
     if (!confirm(msg)) return;
@@ -772,6 +827,8 @@ async function viewClinic(){
     .eq('clinic_id', c.id).gte('shift_date', new Date(Date.now() - 14*864e5).toISOString().slice(0,10))
     .order('shift_date').order('start_time').limit(80));
   const active = b => b && !['cancelled','expired'].includes(b.status);
+  const bids = [...new Set(shifts.map(s => s.bundle_id).filter(Boolean))];
+  const bundles = bids.length ? Object.fromEntries(must(await sb.from('bundles').select('*').in('id', bids)).map(x => [x.id, x])) : {};
   app.querySelector('main').innerHTML = `
     <div class="between"><div><p class="muted" style="margin:0">لوحة العيادة</p><h1>${esc(c.name)}</h1></div>${chip(c.status)}</div>
     ${c.status !== 'verified' ? `<div class="notice">${c.status === 'rejected' ? 'العيادة اترفضت: ' + esc(c.reject_reason || '') : 'العيادة لسه ما اتوثّقتش. ابعت تسجيل النقابة أو الترخيص على واتساب من صفحة البيانات.'} <a href="#/clinic/edit">البيانات</a></div>` : ''}
@@ -781,57 +838,112 @@ async function viewClinic(){
     <a class="btn block" href="#/clinic/new">${icon.plus} اعرض شيفت فاضي</a>
     <h2>الشيفتات</h2>
     ${shifts.length ? shifts.map(s => { const b = (s.bookings || []).find(active); return `
-      <div class="card stack"><div class="between"><strong>${dateAr(s.shift_date)}</strong>${b ? chip(b.status) : chip(s.status)}</div>
+      <div class="card stack"><div class="between"><strong>${dateAr(s.shift_date)}</strong>${b ? chip(b.status) : s.status === 'open' && s.paused ? '<span class="chip warn">غير متاح دلوقتي</span>' : chip(s.status)}</div>
         <div class="muted">${timeAr(s.start_time)} – ${timeAr(s.end_time)} · ${priceText(s)}</div>
+        <div class="muted">${modeText(s)}</div>
+        ${s.bundle_id ? `<div><span class="chip">باقة: ${esc(bundles[s.bundle_id]?.title || '')}${bundles[s.bundle_id]?.discount_pct ? ` · خصم ${bundles[s.bundle_id].discount_pct}%` : ''}</span></div>` : ''}
         ${b ? `<div class="between"><span>د. ${esc(b.doctors?.profiles?.full_name || '')}</span><a class="btn sec" href="#/clinic/booking/${b.id}">التفاصيل</a></div>`
-            : s.status === 'open' ? `<button class="btn bad" data-cancel="${s.id}">إلغاء الشيفت</button>` : ''}
+            : s.status === 'open' ? `<div class="row">
+                ${s.bundle_id ? '' : `<a class="btn sec" href="#/clinic/shift/${s.id}" style="min-height:40px">تعديل</a>`}
+                <button class="btn sec" data-pause="${s.id}|${s.paused ? 0 : 1}" style="min-height:40px">${s.paused ? 'خليه متاح' : 'غير متاح دلوقتي'}</button>
+                <button class="btn bad" data-cancel="${s.id}" style="min-height:40px">إلغاء</button></div>` : ''}
       </div>`; }).join('') : '<div class="card muted">لسه ما عرضتش شيفتات.</div>'}`;
+  app.querySelectorAll('[data-pause]').forEach(btn => btn.onclick = () => run(btn, async () => {
+    const [sid, on] = btn.dataset.pause.split('|');
+    must(await sb.from('shifts').update({ paused:on === '1' }).eq('id', sid));
+    toast(on === '1' ? 'الشيفت مستخبي عن الدكاترة لحد ما تخليه متاح' : 'الشيفت رجع متاح'); viewClinic();
+  }));
   app.querySelectorAll('[data-cancel]').forEach(btn => btn.onclick = () => run(btn, async () => {
     if (!confirm('تلغي الشيفت ده؟')) return;
     must(await sb.from('shifts').update({ status:'cancelled' }).eq('id', btn.dataset.cancel)); viewClinic();
   }));
 }
 
-function viewNewShift(){
+async function viewNewShift(editId){
   if (!S.clinic) { location.hash = '#/clinic/edit'; return; }
+  let ed = null;
+  if (editId) {
+    shell('<div class="spin">جاري التحميل…</div>', '#/clinic');
+    ed = (await sb.from('shifts').select('*').eq('id', editId).maybeSingle()).data;
+    if (!ed || ed.status !== 'open' || ed.bundle_id) { app.querySelector('main').innerHTML = '<a href="#/clinic">→ عيادتي</a><div class="card">الشيفت ده مينفعش يتعدّل (محجوز أو جزء من باقة).</div>'; return; }
+  }
   const today = new Date(Date.now() + 2*36e5).toISOString().slice(0,10);
-  shell(`<h1>شيفت جديد</h1>
+  const v = ed || { shift_date:today, start_time:'10:00', unit:'shift', mode:'fixed', price:500, hourly_rate:150, percent:35, min_guarantee:300, includes:S.clinic.equipment || [], notes:'' };
+  const durNow = ed ? shiftHrs(ed) : 5;
+  shell(`${ed ? '<a href="#/clinic">→ عيادتي</a>' : ''}<h1>${ed ? 'تعديل الشيفت' : 'شيفت جديد'}</h1>
     ${S.clinic.status !== 'verified' ? '<div class="notice">تقدر تعرض شيفتات بعد توثيق العيادة.</div>' : ''}
-    <section class="card stack">
-      <div><label for="n-d">اليوم</label><input id="n-d" type="date" min="${today}" value="${today}"></div>
-      <div class="grid2"><div><label for="n-s">من</label><input id="n-s" type="time" value="10:00"></div>
-        <div><label for="n-e">إلى</label><input id="n-e" type="time" value="15:00"></div></div>
-      <div><label for="n-rep">كرره كل أسبوع لمدة</label><select id="n-rep"><option value="1">مرة واحدة</option><option value="4">4 أسابيع</option><option value="8">8 أسابيع</option></select></div>
+    <section class="card stack"><h2>نوع العرض</h2>
+      <div class="seg" role="group" aria-label="نوع العرض"><button type="button" id="u-s" aria-pressed="true">شيفت (٤–٦ ساعات)</button><button type="button" id="u-h" aria-pressed="false">بالساعات (٢–٣ ساعات)</button></div>
+      <div><label for="n-d">اليوم</label><input id="n-d" type="date" min="${today}" value="${esc(v.shift_date)}"></div>
+      <div class="grid2"><div><label for="n-s">من</label><input id="n-s" type="time" value="${esc(String(v.start_time).slice(0,5))}"></div>
+        <div><label for="n-h">المدة</label><select id="n-h"></select></div></div>
+      <p class="muted" style="margin:0" id="n-end"></p>
+      ${ed ? '' : `<div><label for="n-rep">تكرار</label><select id="n-rep"><option value="1">مرة واحدة</option>
+        <option value="d3">كل يوم لمدة 3 أيام</option><option value="d5">كل يوم لمدة 5 أيام</option><option value="d7">كل يوم لمدة 7 أيام</option>
+        <option value="w2">كل أسبوع لمدة أسبوعين</option><option value="w4">كل أسبوع لمدة 4 أسابيع</option><option value="w8">كل أسبوع لمدة 8 أسابيع</option></select></div>`}
     </section>
-    <section class="card stack"><h2>طريقة الدفع</h2>
-      <div class="seg" role="group" aria-label="طريقة الدفع"><button type="button" id="m-f" aria-pressed="true">سعر ثابت</button><button type="button" id="m-p" aria-pressed="false">نسبة من الدخل</button></div>
-      <div id="m-fixed"><label for="n-price">سعر الشيفت (جنيه)</label><input id="n-price" type="number" value="500" min="50"></div>
-      <div id="m-pct" class="grid2" hidden><div><label for="n-pct">نسبة العيادة %</label><input id="n-pct" type="number" value="35" min="5" max="80"></div>
-        <div><label for="n-min">الحد الأدنى (جنيه)</label><input id="n-min" type="number" value="300" min="0"></div></div>
+    <section class="card stack"><h2>السعر</h2>
+      <div class="seg" role="group" aria-label="طريقة الدفع" id="m-seg"><button type="button" id="m-f" aria-pressed="true">سعر ثابت</button><button type="button" id="m-p" aria-pressed="false">نسبة من الدخل</button></div>
+      <div id="m-fixed"><label for="n-price">سعر الشيفت (جنيه)</label><input id="n-price" type="number" value="${esc(v.price ?? 500)}" min="50"></div>
+      <div id="m-hour" hidden><label for="n-rate">سعر الساعة (جنيه)</label><input id="n-rate" type="number" value="${esc(v.hourly_rate ?? 150)}" min="25"></div>
+      <div id="m-pct" class="grid2" hidden><div><label for="n-pct">نسبة العيادة %</label><input id="n-pct" type="number" value="${esc(v.percent ?? 35)}" min="5" max="80"></div>
+        <div><label for="n-min">الحد الأدنى (جنيه)</label><input id="n-min" type="number" value="${esc(v.min_guarantee ?? 300)}" min="0"></div></div>
       <p class="muted" style="margin:0" id="m-note"></p>
     </section>
+    ${ed ? '' : `<section class="card stack" id="b-box" hidden><h2>باقة بخصم</h2>
+      <label style="display:flex;gap:8px;align-items:center"><input type="checkbox" id="b-on" style="width:20px;min-height:20px"> اعرض الشيفتات دي باقة واحدة يحجزها دكتور واحد</label>
+      <div id="b-f" class="grid2" hidden><div><label for="b-t">اسم الباقة</label><input id="b-t" maxlength="80" placeholder="كل سبت لمدة شهر"></div>
+        <div><label for="b-d">الخصم %</label><input id="b-d" type="number" min="0" max="50" value="10"></div></div>
+      <p class="muted" style="margin:0" id="b-note">الدكتور بيحجز الباقة كلها ويحوّل مرة واحدة. الباقة من ٢ لـ ١٢ شيفت، وبسعر ثابت بس.</p></section>`}
     <section class="card stack"><h2>الشيفت يشمل</h2>
-      <div><label for="n-inc">افصل بفاصلة</label><input id="n-inc" value="${esc((S.clinic.equipment || []).join('، '))}"></div>
-      <div><label for="n-notes">ملاحظات</label><textarea id="n-notes" maxlength="400" placeholder="الخامات على الطبيب، أو متاحة بسعر الجملة"></textarea></div>
+      <div><label for="n-inc">افصل بفاصلة</label><input id="n-inc" value="${esc((v.includes || []).join('، '))}"></div>
+      <div><label for="n-notes">ملاحظات</label><textarea id="n-notes" maxlength="400" placeholder="الخامات على الطبيب، أو متاحة بسعر الجملة">${esc(v.notes || '')}</textarea></div>
     </section>
-    <button class="btn block" id="n-save" ${S.clinic.status !== 'verified' ? 'disabled' : ''}>اعرض الشيفت</button>`, '#/clinic/new');
-  let mode = 'fixed';
+    <button class="btn block" id="n-save" ${S.clinic.status !== 'verified' ? 'disabled' : ''}>${ed ? 'حفظ التعديل' : 'اعرض'}</button>`, ed ? '#/clinic' : '#/clinic/new');
+  let unit = v.unit === 'hours' ? 'hours' : 'shift', mode = v.mode === 'percent' && unit === 'shift' ? 'percent' : 'fixed';
   const fp = Number(S.settings.commission_fixed_pct), pp = Number(S.settings.commission_percent_pct), pm = Number(S.settings.commission_min);
-  const note = () => $('m-note').textContent = mode === 'fixed'
-    ? `عمولة المنصة ${fp}% من السعر، والباقي يتحوّل لك.`
-    : `عمولة المنصة ${pp}% من دخل الشيفت (أقلها ${pm} جنيه) وبتتخصم من نصيبك. الطبيب بيدفع الحد الأدنى مقدمًا.`;
-  const set = m => { mode = m; $('m-f').setAttribute('aria-pressed', m === 'fixed'); $('m-p').setAttribute('aria-pressed', m === 'percent');
-    $('m-fixed').hidden = m !== 'fixed'; $('m-pct').hidden = m !== 'percent'; note(); };
-  $('m-f').onclick = () => set('fixed'); $('m-p').onclick = () => set('percent'); note();
+  const endOf = () => { const [h, m] = ($('n-s').value || '00:00').split(':').map(Number), t = h * 60 + m + Number($('n-h').value) * 60; return t > 24 * 60 ? null : `${String(Math.floor(t / 60) % 24).padStart(2, '0')}:${String(t % 60).padStart(2, '0')}`; };
+  const draw = () => {
+    $('u-s').setAttribute('aria-pressed', unit === 'shift'); $('u-h').setAttribute('aria-pressed', unit === 'hours');
+    const opts = unit === 'hours' ? [2, 3] : [4, 5, 6], cur = Number($('n-h').value) || durNow;
+    $('n-h').innerHTML = opts.map(n => `<option value="${n}" ${n === (opts.includes(cur) ? cur : opts[opts.length - 1]) ? 'selected' : ''}>${hrsAr(n)}</option>`).join('');
+    if (unit === 'hours') mode = 'fixed';
+    $('m-seg').hidden = unit === 'hours';
+    $('m-f').setAttribute('aria-pressed', mode === 'fixed'); $('m-p').setAttribute('aria-pressed', mode === 'percent');
+    $('m-fixed').hidden = !(unit === 'shift' && mode === 'fixed'); $('m-hour').hidden = unit !== 'hours'; $('m-pct').hidden = mode !== 'percent';
+    const e = endOf(); $('n-end').textContent = e ? `لحد ${timeAr(e)}` : 'الوقت ده بيعدّي نص الليل، اختار بداية أبدر';
+    const tot = unit === 'hours' ? (parseInt($('n-rate').value, 10) || 0) * Number($('n-h').value) : null;
+    $('m-note').textContent = mode === 'fixed'
+      ? `${tot != null ? `إجمالي اللي الدكتور بيدفعه ${money(tot)}. ` : ''}عمولة المنصة ${fp}% من السعر، والباقي يتحوّل لك.`
+      : `عمولة المنصة ${pp}% من دخل الشيفت (أقلها ${pm} جنيه) وبتتخصم من نصيبك. الطبيب بيدفع الحد الأدنى مقدمًا.`;
+    if ($('b-box')) { const many = $('n-rep').value !== '1'; $('b-box').hidden = !many || mode !== 'fixed'; if ($('b-box').hidden) $('b-on').checked = false; $('b-f').hidden = !$('b-on').checked; }
+  };
+  $('u-s').onclick = () => { unit = 'shift'; draw(); }; $('u-h').onclick = () => { unit = 'hours'; draw(); };
+  $('m-f').onclick = () => { mode = 'fixed'; draw(); }; $('m-p').onclick = () => { mode = 'percent'; draw(); };
+  ['n-h', 'n-s', 'n-rate', 'n-rep', 'b-on'].forEach(k => $(k)?.addEventListener('input', draw));
+  ['n-h', 'n-rep', 'b-on'].forEach(k => $(k)?.addEventListener('change', draw));
+  draw();
   $('n-save').onclick = e => run(e.target, async () => {
-    const base = { clinic_id:S.clinic.id, start_time:$('n-s').value, end_time:$('n-e').value, mode,
-      includes:csv($('n-inc').value), notes:$('n-notes').value.trim() || null };
-    if (!(base.end_time > base.start_time)) throw new Error('معاد النهاية لازم يكون بعد البداية');
-    if (mode === 'fixed') base.price = parseInt($('n-price').value,10);
-    else { base.percent = parseInt($('n-pct').value,10); base.min_guarantee = parseInt($('n-min').value,10) || 0; }
-    const n = parseInt($('n-rep').value,10), d0 = new Date($('n-d').value + 'T12:00:00');
-    const rows = Array.from({ length:n }, (_, i) => ({ ...base, shift_date:new Date(d0.getTime() + i*7*864e5).toISOString().slice(0,10) }));
-    must(await sb.from('shifts').insert(rows));
+    const end = endOf(); if (!end) throw new Error('الوقت ده بيعدّي نص الليل، اختار بداية أبدر');
+    const base = { start_time:$('n-s').value, end_time:end, unit, mode, includes:csv($('n-inc').value), notes:$('n-notes').value.trim() || null,
+      price:null, hourly_rate:null, percent:null, min_guarantee:null };
+    if (unit === 'hours') { base.hourly_rate = parseInt($('n-rate').value, 10); if (!(base.hourly_rate >= 25)) throw new Error('اكتب سعر الساعة'); }
+    else if (mode === 'fixed') { base.price = parseInt($('n-price').value, 10); if (!(base.price >= 50)) throw new Error('اكتب سعر الشيفت'); }
+    else { base.percent = parseInt($('n-pct').value, 10); base.min_guarantee = parseInt($('n-min').value, 10) || 0; }
+    if (ed) {
+      must(await sb.from('shifts').update({ ...base, shift_date:$('n-d').value }).eq('id', ed.id));
+      toast('اتحفظ التعديل'); location.hash = '#/clinic'; return;
+    }
+    const rp = $('n-rep').value, n = rp === '1' ? 1 : parseInt(rp.slice(1), 10), step = rp[0] === 'd' ? 1 : 7, d0 = new Date($('n-d').value + 'T12:00:00');
+    const dates = Array.from({ length:n }, (_, i) => new Date(d0.getTime() + i * step * 864e5).toISOString().slice(0, 10));
+    if ($('b-on')?.checked) {
+      const disc = parseInt($('b-d').value, 10) || 0; if (disc < 0 || disc > 50) throw new Error('الخصم من 0 لـ 50%');
+      must(await sb.rpc('create_bundle', { p_title:$('b-t').value.trim() || `باقة ${n} شيفتات`, p_discount:disc,
+        p_items:dates.map(d => ({ shift_date:d, start_time:base.start_time, end_time:base.end_time, unit, price:base.price, hourly_rate:base.hourly_rate })),
+        p_includes:base.includes, p_notes:base.notes }));
+      toast(`اتعرضت باقة ${n} شيفتات`); location.hash = '#/clinic'; return;
+    }
+    must(await sb.from('shifts').insert(dates.map(d => ({ ...base, clinic_id:S.clinic.id, shift_date:d }))));
     toast(n > 1 ? `اتعرض ${n} شيفتات` : 'اتعرض الشيفت'); location.hash = '#/clinic';
   });
 }
@@ -937,13 +1049,16 @@ async function viewAdmin(tab = 'verify'){
   }
 
   if (tab === 'pay') {
-    const bk = must(await sb.from('bookings').select('*, shifts(shift_date, start_time, clinic_id)').in('status',['payment_review','settlement_review']).order('created_at'));
+    const bkAll = must(await sb.from('bookings').select('*, shifts(shift_date, start_time, clinic_id)').in('status',['payment_review','settlement_review']).order('created_at'));
+    const seen = {}, bk = [];
+    bkAll.forEach(b => { const k = b.status === 'payment_review' && b.bundle_id ? b.bundle_id + b.doctor_id : null;
+      if (!k) return bk.push(b); if (seen[k]) { seen[k].amount_due += b.amount_due; seen[k]._n++; return; } seen[k] = { ...b, _n:1 }; bk.push(seen[k]); });
     const bcn = await clinicNames(bk.map(b => b.shifts.clinic_id));
     const hs = must(await sb.from('hires').select('*').eq('status','payment_review'));
     const n = await names([...bk.map(b => b.doctor_id), ...hs.map(h => h.doctor_id)]);
     box.innerHTML = `<p class="muted">طابق رقم العملية والمبلغ مع كشف حسابك في البنك قبل التأكيد — ما تعتمدش على الصورة لوحدها.</p>` +
       (bk.map(b => { const settle = b.status === 'settlement_review'; return `<div class="card stack">
-        <div class="between"><strong>${settle ? 'تسوية' : 'حجز'} · ${money(settle ? b.settle_due : b.amount_due)}</strong>${chip(b.status)}</div>
+        <div class="between"><strong>${settle ? 'تسوية' : b._n ? `باقة ${b._n} شيفتات` : 'حجز'} · ${money(settle ? b.settle_due : b.amount_due)}</strong>${chip(b.status)}</div>
         <div class="muted">د. ${esc(n[b.doctor_id])} ← ${esc(bcn[b.shifts.clinic_id] || '')} · ${dateAr(b.shifts.shift_date)}</div>
         <div>رقم العملية: <strong dir="ltr">${esc(settle ? b.settle_ref : b.pay_ref)}</strong></div>
         <div class="row">${docBtn(settle ? b.settle_proof_path : b.proof_path,'صورة التحويل')}</div>
@@ -1468,6 +1583,7 @@ async function route(){
   try {
     if (r === 'doctor') {
       if (p1 === 'shift' && p2) return await viewShift(p2);
+      if (p1 === 'bundle' && p2) return await viewBundle(p2);
       if (p1 === 'bookings') return await viewBookings();
       if (p1 === 'booking' && p2) return await viewBooking(p2);
       if (p1 === 'profile') return await viewProfile();
@@ -1478,7 +1594,8 @@ async function route(){
     }
     if (r === 'clinic') {
       if (p1 === 'clinic' && p2 === 'edit') return await viewClinicEdit();
-      if (p1 === 'clinic' && p2 === 'new') return viewNewShift();
+      if (p1 === 'clinic' && p2 === 'new') return await viewNewShift();
+      if (p1 === 'clinic' && p2 === 'shift' && p3) return await viewNewShift(p3);
       if (p1 === 'clinic' && p2 === 'booking' && p3) return await viewClinicBooking(p3);
       if (p1 === 'hire' && p2) return await viewHire(p2);
       if (p1 === 'clinic' && p2 === 'rentals') return await viewClinicRentals();
