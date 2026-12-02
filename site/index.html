@@ -60,6 +60,8 @@ input:focus,select:focus,textarea:focus{outline:2px solid var(--gold);outline-of
 .tabs{display:flex;gap:6px;overflow-x:auto;padding-bottom:4px}
 .tabs button{font:inherit;font-size:13px;white-space:nowrap;border:1px solid #CBD2DA;background:#fff;border-radius:18px;padding:8px 14px;cursor:pointer;color:var(--ink)}
 .tabs button[aria-selected="true"]{background:var(--ink);color:#fff;border-color:var(--ink)}
+.tabs a.tablink{font-size:13px;white-space:nowrap;border:1px solid #CBD2DA;background:#fff;border-radius:18px;padding:8px 14px;color:var(--ink);text-decoration:none}
+.tabs a.tablink[aria-selected="true"]{background:var(--ink);color:#fff;border-color:var(--ink)}
 nav.bottom{position:fixed;bottom:0;left:0;right:0;background:#fff;border-top:1px solid var(--line);display:flex;justify-content:center;padding-bottom:env(safe-area-inset-bottom)}
 nav.bottom .in{max-width:560px;width:100%;display:grid;grid-auto-flow:column;grid-auto-columns:1fr}
 nav.bottom a{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;min-height:64px;font-size:12px;color:var(--muted);text-decoration:none}
@@ -413,7 +415,7 @@ function shell(body, active){
   const r = S.me?.role;
   const links = r === 'doctor' ? [['#/shifts','شيفتات','search'],['#/bookings','حجوزاتي','cal'],['#/rentals','إيجار سنوي','key'],['#/profile','ملفي','user']]
     : r === 'clinic' ? [['#/clinic','عيادتي','home'],['#/clinic/new','شيفت جديد','plus'],['#/clinic/rentals','إيجار سنوي','key'],['#/clinic/edit','البيانات','user']]
-    : r === 'admin' ? [['#/admin','الإدارة','shield']] : [];
+    : r === 'admin' ? [['#/admin','الإدارة','shield'],['#/x/shifts','الشيفتات','search'],['#/x/clinics','العيادات','home'],['#/x/doctors','الأطباء','user']] : [];
   app.innerHTML = `
     <header class="top"><a class="brand" href="#/" aria-label="DentaCore Shift"><span class="logo">${MARK}</span><span class="bname"><small>DENTACORE</small><b>Shift</b></span></a>
       ${S.session ? '<button class="btn sec" id="logout" style="min-height:40px">خروج</button>' : ''}</header>
@@ -1071,6 +1073,194 @@ const howRental = rent => `<section class="card stack"><h2>الإيجار بيت
   </ol>
   <p class="muted" style="margin:0">كل التواصل مع المالك بيكون عن طريقنا لحد الإمضاء. <a href="#/rental-terms">شروط الإيجار السنوي</a></p></section>`;
 
+/* ---------- الأدمن: استعراض المنصة زي المستخدم (عيادات، أطباء، شيفتات) ---------- */
+const xNames = async ids => { const u = [...new Set(ids.filter(Boolean))]; if (!u.length) return {}; const r = must(await sb.from('profiles').select('id, full_name, area, created_at').in('id', u)); return Object.fromEntries(r.map(x => [x.id, x])); };
+const xContacts = async ids => { const u = [...new Set(ids.filter(Boolean))]; if (!u.length) return {}; const r = must(await sb.from('contacts').select('*').in('user_id', u)); return Object.fromEntries(r.map(x => [x.user_id, x])); };
+const xRatings = async ids => { const u = [...new Set(ids.filter(Boolean))]; if (!u.length) return {}; const r = must(await sb.from('reviews').select('target_id, rating').in('target_id', u)); const o = {}; r.forEach(x => { (o[x.target_id] = o[x.target_id] || []).push(x.rating); }); return Object.fromEntries(Object.entries(o).map(([k, v]) => [k, { avg:(v.reduce((a, b) => a + b, 0) / v.length).toFixed(1), n:v.length }])); };
+const xRate = r => r ? `⭐ ${r.avg} (${r.n})` : 'لسه مفيش تقييمات';
+const xDoc = (p, t) => p ? `<button class="btn sec" data-doc="${esc(p)}" style="min-height:38px">${t}</button>` : '';
+const xWa = (phone, txt) => { const num = waNum(phone); return num ? `<a class="btn wa" style="min-height:38px" href="${esc(waHref(num, txt || ''))}" target="_blank" rel="noopener">${icon.wa} واتساب</a>` : ''; };
+const xBind = () => app.querySelectorAll('[data-doc]').forEach(b => b.onclick = () => run(b, () => openDoc(b.dataset.doc)));
+const xTabs = cur => `<div class="tabs" role="tablist">${[['#/x/shifts','الشيفتات'],['#/x/clinics','العيادات'],['#/x/doctors','الأطباء']].map(([h, t]) => `<a role="tab" class="tablink" href="${h}" aria-selected="${h === cur}">${t}</a>`).join('')}</div>`;
+const xStatusSel = (id, v, any) => `<select id="${id}"><option value="">${any}</option>${[['verified','موثّق'],['pending','بيتراجع'],['rejected','مرفوض']].map(([k, t]) => `<option value="${k}" ${v === k ? 'selected' : ''}>${t}</option>`).join('')}</select>`;
+
+async function viewXShifts(){
+  shell('<div class="spin">جاري التحميل…</div>', '#/x/shifts');
+  const f = JSON.parse(sessionStorage.getItem('xflt') || '{"st":"open"}');
+  let q = sb.from('shifts').select('*, clinics(id, area, equipment, owner_id)').order('shift_date').order('start_time').limit(150);
+  if (f.st) q = q.eq('status', f.st);
+  if (!f.past) q = q.gte('shift_date', new Date().toISOString().slice(0, 10));
+  let rows = must(await q).filter(s => areaMatch(s.clinics?.area, f.gov, f.area));
+  const cn = await clinicNames(rows.map(s => s.clinics?.id));
+  app.querySelector('main').innerHTML = `<h1>استعراض المنصة</h1>${xTabs('#/x/shifts')}
+    <p class="muted" style="margin:0">ده اللي الدكاترة بيشوفوه، ومعاه اسم العيادة. اضغط على أي شيفت تشوف كل تفاصيله والحجز.</p>
+    <div class="card stack"><div class="grid2">
+      <div><label for="xg">المحافظة</label><select id="xg">${govOpts(f.gov || '', 'كل المحافظات')}</select></div>
+      <div><label for="xa">المنطقة</label><input id="xa" value="${esc(f.area || '')}" placeholder="أي منطقة"></div></div>
+      <div class="grid2"><div><label for="xs">الحالة</label><select id="xs"><option value="">الكل</option>${['open','held','booked','closed'].map(k => `<option value="${k}" ${f.st === k ? 'selected' : ''}>${esc((statusLabel[k] || [k])[0])}</option>`).join('')}</select></div>
+      <label style="display:flex;gap:8px;align-items:center;margin-top:26px"><input type="checkbox" id="xp" ${f.past ? 'checked' : ''} style="width:20px;min-height:20px">اعرض الشيفتات اللي فاتت</label></div>
+      <button class="btn sec" id="xgo">بحث</button></div>
+    <p class="muted" style="margin:0">${rows.length} شيفت</p>
+    ${rows.map(s => `<article class="card stack">
+      <div class="between"><div><strong>${esc(cn[s.clinics?.id] || 'عيادة')}</strong> <span class="muted">· ${esc(s.clinics?.area || '')}</span>
+        <div class="muted">${dateAr(s.shift_date)} · ${timeAr(s.start_time)} – ${timeAr(s.end_time)}</div></div>${chip(s.status)}</div>
+      <div class="row">${(s.includes.length ? s.includes : s.clinics?.equipment || []).slice(0, 5).map(t => `<span class="chip">${esc(t)}</span>`).join('')}</div>
+      <div class="between"><div><div class="price">${priceText(s)}</div><div class="muted">${modeText(s)}</div></div>
+        <a class="btn" href="#/x/shift/${s.id}">التفاصيل</a></div></article>`).join('') || '<div class="card muted">مفيش شيفتات بالبحث ده.</div>'}`;
+  $('xgo').onclick = () => { sessionStorage.setItem('xflt', JSON.stringify({ gov:$('xg').value, area:$('xa').value.trim(), st:$('xs').value, past:$('xp').checked })); viewXShifts(); };
+}
+
+async function viewXShift(id){
+  shell('<div class="spin">جاري التحميل…</div>', '#/x/shifts');
+  const s = must(await sb.from('shifts').select('*, clinics(id, area, equipment, owner_id, photo_paths)').eq('id', id).single());
+  const c = (must(await sb.rpc('clinic_full', { p_ids:[s.clinic_id] })) || [])[0] || {};
+  const bk = must(await sb.from('bookings').select('*').eq('shift_id', id).order('created_at', { ascending:false }));
+  const n = await xNames([c.owner_id, ...bk.map(b => b.doctor_id)]), ct = await xContacts([c.owner_id, ...bk.map(b => b.doctor_id)]), rt = await xRatings([c.owner_id, ...bk.map(b => b.doctor_id)]);
+  const inc = s.includes.length ? s.includes : s.clinics.equipment;
+  app.querySelector('main').innerHTML = `<a href="#/x/shifts">→ رجوع</a>
+    <section class="card stack">
+      ${s.clinics.photo_paths?.length ? `<div class="thumbs">${s.clinics.photo_paths.slice(0, 3).map(p => `<img src="${esc(mediaUrl(p))}" alt="صورة العيادة" loading="lazy">`).join('')}</div>` : ''}
+      <div class="between"><h1 style="font-size:18px">${esc(c.name || 'عيادة')}</h1>${chip(s.status)}</div>
+      <div class="muted">${esc(s.clinics.area)} · ${dateAr(s.shift_date)} · ${timeAr(s.start_time)} – ${timeAr(s.end_time)}</div>
+      <div class="muted">تقييم العيادة: ${xRate(rt[c.owner_id])}</div>
+      <a class="btn sec" href="#/x/clinic/${s.clinic_id}">صفحة العيادة كاملة</a></section>
+    <section class="card"><h2>الشيفت يشمل</h2><div class="row">${inc.map(t => `<span class="chip">${esc(t)}</span>`).join('') || '<span class="muted">مش محدد</span>'}</div>
+      ${s.notes ? `<p class="muted">${esc(s.notes)}</p>` : ''}</section>
+    <section class="card stack"><h2>السعر</h2><div class="price">${priceText(s)}</div><div class="muted">${modeText(s)}</div></section>
+    <h2>الحجوزات (${bk.length})</h2>
+    ${bk.map(b => `<div class="card stack"><div class="between"><a href="#/x/doctor/${b.doctor_id}"><strong>د. ${esc(n[b.doctor_id]?.full_name || '')}</strong></a>${chip(b.status)}</div>
+      <div class="muted">${xRate(rt[b.doctor_id])} · المدفوع مقدم ${money(b.amount_due)}${b.platform_fee != null ? ` · عمولتنا ${money(b.platform_fee)}` : ''}</div>
+      <div class="muted">رقم العملية: <span dir="ltr">${esc(b.pay_ref || '—')}</span> · اللوكيشن ${b.location_sent ? 'اتبعت ✓' : 'لسه'}</div>
+      <div class="row">${xWa(ct[b.doctor_id]?.phone)}${xDoc(b.proof_path, 'صورة التحويل')}</div></div>`).join('') || '<div class="card muted">مفيش حجوزات على الشيفت ده.</div>'}`;
+  xBind();
+}
+
+async function viewXClinics(){
+  shell('<div class="spin">جاري التحميل…</div>', '#/x/clinics');
+  const f = JSON.parse(sessionStorage.getItem('xcflt') || '{}');
+  let cls = must(await sb.rpc('clinic_full')) || [];
+  if (f.st) cls = cls.filter(c => c.status === f.st);
+  cls = cls.filter(c => areaMatch(c.area, f.gov, f.area));
+  const today = new Date().toISOString().slice(0, 10);
+  const sh = cls.length ? must(await sb.from('shifts').select('clinic_id').eq('status', 'open').gte('shift_date', today).in('clinic_id', cls.map(c => c.id))) : [];
+  const open = {}; sh.forEach(x => open[x.clinic_id] = (open[x.clinic_id] || 0) + 1);
+  const n = await xNames(cls.map(c => c.owner_id)), rt = await xRatings(cls.map(c => c.owner_id));
+  app.querySelector('main').innerHTML = `<h1>استعراض المنصة</h1>${xTabs('#/x/clinics')}
+    <div class="card stack"><div class="grid2">
+      <div><label for="xg">المحافظة</label><select id="xg">${govOpts(f.gov || '', 'كل المحافظات')}</select></div>
+      <div><label for="xa">المنطقة</label><input id="xa" value="${esc(f.area || '')}" placeholder="أي منطقة"></div></div>
+      <div><label for="xs">التوثيق</label>${xStatusSel('xs', f.st || '', 'الكل')}</div>
+      <button class="btn sec" id="xgo">بحث</button></div>
+    <p class="muted" style="margin:0">${cls.length} عيادة</p>
+    ${cls.map(c => `<a class="card stack" href="#/x/clinic/${c.id}" style="text-decoration:none;color:inherit">
+      <div class="between"><strong>${esc(c.name)}</strong>${chip(c.status)}</div>
+      <div class="muted">${esc(c.area)} · د. ${esc(n[c.owner_id]?.full_name || '')}</div>
+      <div class="muted">${xRate(rt[c.owner_id])} · شيفتات متاحة: ${open[c.id] || 0}</div></a>`).join('') || '<div class="card muted">مفيش عيادات بالبحث ده.</div>'}`;
+  $('xgo').onclick = () => { sessionStorage.setItem('xcflt', JSON.stringify({ gov:$('xg').value, area:$('xa').value.trim(), st:$('xs').value })); viewXClinics(); };
+}
+
+async function viewXClinic(id){
+  shell('<div class="spin">جاري التحميل…</div>', '#/x/clinics');
+  const c = (must(await sb.rpc('clinic_full', { p_ids:[id] })) || [])[0];
+  if (!c) { app.querySelector('main').innerHTML = '<a href="#/x/clinics">→ رجوع</a><div class="card">العيادة دي مش موجودة.</div>'; return; }
+  const [priv, sh, revs, rents] = await Promise.all([
+    sb.from('clinic_private').select('*').eq('clinic_id', id).maybeSingle(),
+    sb.from('shifts').select('*, bookings(id, doctor_id, status, amount_due, platform_fee)').eq('clinic_id', id).order('shift_date', { ascending:false }).limit(60),
+    sb.from('reviews').select('*').eq('target_id', c.owner_id).order('created_at', { ascending:false }),
+    sb.from('rentals').select('id, title, monthly_rent, status').eq('owner_id', c.owner_id)]);
+  const p = priv.data || {}, shifts = must(sh), rv = must(revs), rn = rents.data || [];
+  const docIds = shifts.flatMap(s => (s.bookings || []).map(b => b.doctor_id));
+  const n = await xNames([c.owner_id, ...docIds, ...rv.map(r => r.author_id)]), ct = await xContacts([c.owner_id]);
+  const avg = rv.length ? (rv.reduce((a, r) => a + r.rating, 0) / rv.length).toFixed(1) : null;
+  const live = b => !['cancelled', 'expired'].includes(b.status);
+  app.querySelector('main').innerHTML = `<a href="#/x/clinics">→ رجوع</a>
+    <section class="card stack">
+      ${c.photo_paths?.length ? `<div class="thumbs">${c.photo_paths.slice(0, 4).map(ph => `<img src="${esc(mediaUrl(ph))}" alt="صورة العيادة" loading="lazy">`).join('')}</div>` : ''}
+      <div class="between"><h1 style="font-size:20px">${esc(c.name)}</h1>${chip(c.status)}</div>
+      <div class="muted">${esc(c.area)} · مسجّلة من ${new Date(c.created_at).toLocaleDateString('ar-EG')}</div>
+      <div class="muted">${avg ? `⭐ ${avg} من 5 (${rv.length} تقييم)` : 'لسه مفيش تقييمات'}</div>
+      ${c.reject_reason ? `<div class="notice">سبب الرفض: ${esc(c.reject_reason)}</div>` : ''}</section>
+    <section class="card stack"><h2>صاحب العيادة</h2>
+      <div><strong>د. ${esc(n[c.owner_id]?.full_name || '')}</strong></div>
+      <div class="muted" dir="ltr" style="text-align:right">${esc(ct[c.owner_id]?.phone || 'مفيش رقم')}</div>
+      <div class="row">${xWa(ct[c.owner_id]?.phone)}${xDoc(c.license_path, 'الترخيص')}</div></section>
+    <section class="card stack"><h2>اللوكيشن</h2>
+      <div>${esc(p.address || 'العنوان مش متسجّل')}</div>
+      ${safeUrl(p.map_link) ? `<a class="btn sec" href="${esc(safeUrl(p.map_link))}" target="_blank" rel="noopener">افتح على الخريطة</a>` : p.map_link ? `<div class="muted" dir="ltr" style="text-align:right">${esc(p.map_link)}</div>` : '<span class="muted">مفيش لينك خريطة</span>'}</section>
+    <section class="card"><h2>التجهيزات</h2><div class="row">${(c.equipment || []).map(t => `<span class="chip">${esc(t)}</span>`).join('') || '<span class="muted">مش محددة</span>'}</div></section>
+    <h2>الشيفتات (${shifts.length})</h2>
+    ${shifts.map(s => { const b = (s.bookings || []).find(live); return `<a class="card stack" href="#/x/shift/${s.id}" style="text-decoration:none;color:inherit">
+      <div class="between"><div><strong>${dateAr(s.shift_date)}</strong> <span class="muted">${timeAr(s.start_time)} – ${timeAr(s.end_time)}</span></div>${chip(s.status)}</div>
+      <div class="muted">${priceText(s)} · ${modeText(s)}</div>
+      ${b ? `<div class="muted">حجزه: د. ${esc(n[b.doctor_id]?.full_name || '')} · ${esc((statusLabel[b.status] || [b.status])[0])}</div>` : ''}</a>`; }).join('') || '<div class="card muted">لسه مانزّلتش شيفتات.</div>'}
+    ${rn.length ? `<h2>إيجار سنوي (${rn.length})</h2>${rn.map(r => `<div class="card between"><span>${esc(r.title)} · ${money(r.monthly_rent)} في الشهر</span>${chip(r.status)}</div>`).join('')}` : ''}
+    <h2>التقييمات (${rv.length})</h2>
+    ${rv.map(r => `<div class="card stack"><div class="between"><span>د. ${esc(n[r.author_id]?.full_name || '')}</span><span>${'⭐'.repeat(r.rating)}</span></div>${r.comment ? `<div class="muted">${esc(r.comment)}</div>` : ''}</div>`).join('') || '<div class="card muted">لسه مفيش تقييمات.</div>'}`;
+  xBind();
+}
+
+async function viewXDoctors(){
+  shell('<div class="spin">جاري التحميل…</div>', '#/x/doctors');
+  const f = JSON.parse(sessionStorage.getItem('xdflt') || '{"st":"verified"}');
+  let q = sb.from('doctors').select('*').limit(500);
+  if (f.st) q = q.eq('status', f.st);
+  const docs = must(await q);
+  const n = await xNames(docs.map(d => d.id)), rt = await xRatings(docs.map(d => d.id));
+  const bk = docs.length ? must(await sb.from('bookings').select('doctor_id, status').in('doctor_id', docs.map(d => d.id))) : [];
+  const cnt = {}; bk.filter(b => !['cancelled', 'expired'].includes(b.status)).forEach(b => cnt[b.doctor_id] = (cnt[b.doctor_id] || 0) + 1);
+  let rows = docs.filter(d => areaMatch(n[d.id]?.area, f.gov, f.area));
+  rows.sort((a, b) => (cnt[b.id] || 0) - (cnt[a.id] || 0) || String(n[a.id]?.full_name).localeCompare(String(n[b.id]?.full_name), 'ar'));
+  app.querySelector('main').innerHTML = `<h1>استعراض المنصة</h1>${xTabs('#/x/doctors')}
+    <div class="card stack"><div class="grid2">
+      <div><label for="xg">المحافظة</label><select id="xg">${govOpts(f.gov || '', 'كل المحافظات')}</select></div>
+      <div><label for="xa">المنطقة</label><input id="xa" value="${esc(f.area || '')}" placeholder="أي منطقة"></div></div>
+      <div><label for="xs">التوثيق</label>${xStatusSel('xs', f.st || '', 'الكل')}</div>
+      <button class="btn sec" id="xgo">بحث</button></div>
+    <p class="muted" style="margin:0">${rows.length} طبيب</p>
+    ${rows.map(d => `<a class="card stack" href="#/x/doctor/${d.id}" style="text-decoration:none;color:inherit">
+      <div class="between"><strong>د. ${esc(n[d.id]?.full_name || '')}</strong>${chip(d.status)}</div>
+      <div class="muted">${esc(n[d.id]?.area || '—')}${d.grad_year ? ` · دفعة ${esc(d.grad_year)}` : ''}</div>
+      <div class="muted">${xRate(rt[d.id])} · حجوزات: ${cnt[d.id] || 0}</div>
+      ${d.specialties?.length ? `<div class="row">${d.specialties.slice(0, 4).map(t => `<span class="chip">${esc(t)}</span>`).join('')}</div>` : ''}</a>`).join('') || '<div class="card muted">مفيش أطباء بالبحث ده.</div>'}`;
+  $('xgo').onclick = () => { sessionStorage.setItem('xdflt', JSON.stringify({ gov:$('xg').value, area:$('xa').value.trim(), st:$('xs').value })); viewXDoctors(); };
+}
+
+async function viewXDoctor(id){
+  shell('<div class="spin">جاري التحميل…</div>', '#/x/doctors');
+  const d = (await sb.from('doctors').select('*').eq('id', id).maybeSingle()).data;
+  if (!d) { app.querySelector('main').innerHTML = '<a href="#/x/doctors">→ رجوع</a><div class="card">الطبيب ده مش موجود.</div>'; return; }
+  const [bkr, rvr, hr] = await Promise.all([
+    sb.from('bookings').select('*, shifts(id, shift_date, start_time, end_time, clinic_id, mode, price, percent, min_guarantee)').eq('doctor_id', id).order('created_at', { ascending:false }).limit(100),
+    sb.from('reviews').select('*').eq('target_id', id).order('created_at', { ascending:false }),
+    sb.from('hires').select('*').eq('doctor_id', id)]);
+  const bk = must(bkr), rv = must(rvr), hs = hr.data || [];
+  const cn = await clinicNames([...bk.map(b => b.shifts?.clinic_id), ...hs.map(h => h.clinic_id)]);
+  const n = await xNames([id, ...rv.map(r => r.author_id)]), ct = await xContacts([id]);
+  const avg = rv.length ? (rv.reduce((a, r) => a + r.rating, 0) / rv.length).toFixed(1) : null;
+  const done = bk.filter(b => b.status === 'completed').length, live = bk.filter(b => !['cancelled', 'expired'].includes(b.status)).length;
+  app.querySelector('main').innerHTML = `<a href="#/x/doctors">→ رجوع</a>
+    <section class="card stack">
+      <div class="between"><h1 style="font-size:20px">د. ${esc(n[id]?.full_name || '')}</h1>${chip(d.status)}</div>
+      <div class="muted">${esc(n[id]?.area || '—')} · مسجّل من ${n[id]?.created_at ? new Date(n[id].created_at).toLocaleDateString('ar-EG') : '—'}</div>
+      <div class="muted">${avg ? `⭐ ${avg} من 5 (${rv.length} تقييم)` : 'لسه مفيش تقييمات'} · حجوزات: ${live} · خلّص: ${done}</div>
+      <div class="muted">كارنيه: ${esc(d.syndicate_no || '—')} · دفعة ${esc(d.grad_year || '—')}</div>
+      ${d.specialties?.length ? `<div class="row">${d.specialties.map(t => `<span class="chip">${esc(t)}</span>`).join('')}</div>` : ''}
+      ${d.bio ? `<p class="muted" style="margin:0">${esc(d.bio)}</p>` : ''}
+      ${d.reject_reason ? `<div class="notice">سبب الرفض: ${esc(d.reject_reason)}</div>` : ''}
+      <div class="muted" dir="ltr" style="text-align:right">${esc(ct[id]?.phone || 'مفيش رقم')}</div>
+      <div class="row">${xWa(ct[id]?.phone)}${xDoc(d.card_path, 'الكارنيه')}${xDoc(d.cert_path, 'الشهادة')}</div></section>
+    <h2>الحجوزات (${bk.length})</h2>
+    ${bk.map(b => { const s = b.shifts || {}; return `<div class="card stack">
+      <div class="between"><a href="#/x/clinic/${s.clinic_id}"><strong>${esc(cn[s.clinic_id] || 'عيادة')}</strong></a>${chip(b.status)}</div>
+      <div class="muted">${s.shift_date ? dateAr(s.shift_date) : ''}${s.start_time ? ` · ${timeAr(s.start_time)} – ${timeAr(s.end_time)}` : ''}</div>
+      <div class="muted">المدفوع مقدم ${money(b.amount_due)}${b.platform_fee != null ? ` · عمولتنا ${money(b.platform_fee)}` : ''}</div>
+      <a href="#/x/shift/${s.id}">تفاصيل الشيفت</a></div>`; }).join('') || '<div class="card muted">لسه ماحجزش.</div>'}
+    ${hs.length ? `<h2>التعامل المباشر (${hs.length})</h2>${hs.map(h => `<div class="card between"><span>${esc(cn[h.clinic_id] || 'عيادة')} · ${money(h.amount_due)}</span>${chip(h.status)}</div>`).join('')}` : ''}
+    <h2>التقييمات (${rv.length})</h2>
+    ${rv.map(r => `<div class="card stack"><div class="between"><span>${esc(n[r.author_id]?.full_name || '')}</span><span>${'⭐'.repeat(r.rating)}</span></div>${r.comment ? `<div class="muted">${esc(r.comment)}</div>` : ''}</div>`).join('') || '<div class="card muted">لسه مفيش تقييمات.</div>'}`;
+  xBind();
+}
+
 async function viewRentals(){
   shell('<div class="spin">جاري التحميل…</div>', '#/rentals');
   const area = sessionStorage.getItem('rarea') || '', rgov = sessionStorage.getItem('rgov') || '';
@@ -1295,7 +1485,15 @@ async function route(){
       if (p1 === 'clinic' && p2 === 'rental' && p3) return await viewRentalEdit(p3 === 'new' ? null : p3);
       return await viewClinic();
     }
-    if (r === 'admin') return await viewAdmin();
+    if (r === 'admin') {
+      if (p1 === 'x' && p2 === 'shifts') return await viewXShifts();
+      if (p1 === 'x' && p2 === 'shift' && p3) return await viewXShift(p3);
+      if (p1 === 'x' && p2 === 'clinics') return await viewXClinics();
+      if (p1 === 'x' && p2 === 'clinic' && p3) return await viewXClinic(p3);
+      if (p1 === 'x' && p2 === 'doctors') return await viewXDoctors();
+      if (p1 === 'x' && p2 === 'doctor' && p3) return await viewXDoctor(p3);
+      return await viewAdmin();
+    }
   } catch(e) { toast(errMsg(e)); console.error(e); }
 }
 window.addEventListener('hashchange', route);
