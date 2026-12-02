@@ -1097,7 +1097,7 @@ async function viewXShifts(){
     <div class="card stack"><div class="grid2">
       <div><label for="xg">المحافظة</label><select id="xg">${govOpts(f.gov || '', 'كل المحافظات')}</select></div>
       <div><label for="xa">المنطقة</label><input id="xa" value="${esc(f.area || '')}" placeholder="أي منطقة"></div></div>
-      <div class="grid2"><div><label for="xs">الحالة</label><select id="xs"><option value="">الكل</option>${['open','held','booked','closed'].map(k => `<option value="${k}" ${f.st === k ? 'selected' : ''}>${esc((statusLabel[k] || [k])[0])}</option>`).join('')}</select></div>
+      <div class="grid2"><div><label for="xs">الحالة</label><select id="xs"><option value="">الكل</option>${['open','held','booked','completed','cancelled'].map(k => `<option value="${k}" ${f.st === k ? 'selected' : ''}>${esc((statusLabel[k] || [k])[0])}</option>`).join('')}</select></div>
       <label style="display:flex;gap:8px;align-items:center;margin-top:26px"><input type="checkbox" id="xp" ${f.past ? 'checked' : ''} style="width:20px;min-height:20px">اعرض الشيفتات اللي فاتت</label></div>
       <button class="btn sec" id="xgo">بحث</button></div>
     <p class="muted" style="margin:0">${rows.length} شيفت</p>
