@@ -1325,8 +1325,11 @@ const erBind = after => app.querySelectorAll('[data-erdone]').forEach(b => b.onc
 }));
 
 async function erShow(after){
-  try { const list = await myEditRequests(); const m = app.querySelector('main'); if (!list.length || !m) return;
-    m.insertAdjacentHTML('afterbegin', erBanner(list)); erBind(after); } catch (e) {}
+  try { const m = app.querySelector('main'); if (!m) return;
+    const [list, props] = await Promise.all([myEditRequests(), myProposals()]);
+    if (list.length) { m.insertAdjacentHTML('afterbegin', erBanner(list)); erBind(after); }
+    if (props.length) { m.insertAdjacentHTML('afterbegin', await proposalCards(props)); proposalBind(after); }
+  } catch (e) {}
 }
 const ER_ST = { open:['مستني التعديل','warn'], done:['قال إنه عدّل','ok'], closed:['اتقفل',''] };
 async function xReqBox(kind, targetId, userId, phone, label){
@@ -1374,10 +1377,87 @@ async function viewXRequests(){
   const rentIds = rs.filter(r => r.target_kind === 'rental').map(r => r.target_id);
   if (rentIds.length) { const rents = must(await sb.from('rentals').select('id, owner_id').in('id', rentIds)); const cl = must(await sb.rpc('clinic_full')) || [];
     rents.forEach(x => { const c = cl.find(c => c.owner_id === x.owner_id); if (c) clinicOf[x.id] = c.id; }); }
+  const pps = must(await sb.from('change_proposals').select('*').eq('status', 'pending').order('created_at', { ascending:false }));
+  const pn = await xNames(pps.map(x => x.user_id));
   app.querySelector('main').innerHTML = `<h1>استعراض المنصة</h1>${xTabs('#/x/requests')}
+    ${pps.length ? `<h2>تعديلات مستنية موافقتهم (${pps.length})</h2>${pps.map(x => `<div class="card stack"><div class="between"><strong>${PK[x.target_kind]} · د. ${esc(pn[x.user_id]?.full_name || '')}</strong><span class="chip warn">مستني موافقته</span></div>
+      <div class="muted" style="font-size:13px">${Object.entries(x.changes).map(([f, v]) => `${PF[f] || esc(f)}: ${esc(pfVal(f, v))}`).join(' · ')}</div></div>`).join('')}<h2>طلبات التعديل</h2>` : ''}
     ${rs.map(r => { const h = link(r) || (clinicOf[r.target_id] ? `#/x/clinic/${clinicOf[r.target_id]}` : '#/x/clinics'); return `<a class="card stack" href="${h}" style="text-decoration:none;color:inherit">
       <div class="between"><strong>${esc(ER_KIND[r.target_kind])} · د. ${esc(n[r.user_id]?.full_name || '')}</strong><span class="chip ${ER_ST[r.status][1]}">${ER_ST[r.status][0]}</span></div>
       <div class="muted" style="white-space:pre-wrap">${esc(r.message)}</div></a>`; }).join('') || '<div class="card muted">مفيش طلبات تعديل مفتوحة.</div>'}`;
+}
+
+/* ---------- تعديلات بيقترحها الأدمن وصاحب الحساب يوافق عليها ---------- */
+const PF = { shift_date:'اليوم', start_time:'من', end_time:'لحد', price:'السعر', hourly_rate:'سعر الساعة', percent:'النسبة %', min_guarantee:'الحد الأدنى',
+  includes:'الشيفت يشمل', notes:'ملاحظات', name:'اسم العيادة', area:'المنطقة', equipment:'التجهيزات', address:'العنوان بالتفصيل', map_link:'لينك الخريطة',
+  title:'اسم الإعلان', monthly_rent:'الإيجار الشهري', description:'الوصف', features:'المميزات', specialties:'التخصصات', bio:'نبذة', grad_year:'سنة التخرج' };
+const PK = { shift:'شيفت', clinic:'بيانات العيادة', rental:'إعلان الإيجار', doctor:'ملفك' };
+const pfVal = (k, v) => v == null || v === '' || (Array.isArray(v) && !v.length) ? '—' : Array.isArray(v) ? v.join('، ')
+  : /_time$/.test(k) ? timeAr(v) : k === 'shift_date' ? dateAr(v) : ['price','hourly_rate','min_guarantee','monthly_rent'].includes(k) ? money(v) : String(v);
+const pfSame = (a, b) => JSON.stringify(Array.isArray(a) ? a : a == null || a === '' ? null : String(a).slice(0, /_time$/.test('') ? 99 : 999)) === JSON.stringify(Array.isArray(b) ? b : b == null || b === '' ? null : String(b));
+const PSPEC = {
+  shift: s => [['shift_date','date'], ['start_time','time'], ['end_time','time'],
+    ...(s.unit === 'hours' ? [['hourly_rate','number']] : s.mode === 'fixed' ? [['price','number']] : [['percent','number'], ['min_guarantee','number']]),
+    ['includes','list'], ['notes','area']],
+  clinic: () => [['name','text'], ['area','text'], ['equipment','list'], ['address','text'], ['map_link','text']],
+  rental: () => [['title','text'], ['area','text'], ['monthly_rent','number'], ['features','list'], ['description','area']],
+  doctor: () => [['specialties','list'], ['bio','area'], ['grad_year','number']] };
+const pfInput = (id, k, t, v) => { const val = Array.isArray(v) ? v.join('، ') : /_time$/.test(k) && v ? String(v).slice(0, 5) : v ?? '';
+  return `<div><label for="${id}">${PF[k]}</label>${t === 'area' ? `<textarea id="${id}" maxlength="1500">${esc(val)}</textarea>` : `<input id="${id}" type="${t === 'list' ? 'text' : t}" value="${esc(val)}" ${t === 'list' ? 'placeholder="افصل بفاصلة"' : ''}>`}</div>`; };
+
+async function xPropose(kind, cur, userId, phone){
+  const spec = PSPEC[kind](cur), k = `pp-${kind}-${cur.id}`;
+  const ps = must(await sb.from('change_proposals').select('*').eq('target_kind', kind).eq('target_id', cur.id).order('created_at', { ascending:false }).limit(10));
+  const st = { pending:['مستني موافقته','warn'], approved:['وافق واتطبّق','ok'], rejected:['رفض',''], cancelled:['اتلغى',''] };
+  return `<section class="card stack"><h2>عدّل وابعتله يوافق</h2>
+    ${ps.map(p => `<div class="stack" style="border-top:1px solid #E6EAEF;padding-top:8px"><div class="between"><span class="muted">${new Date(p.created_at).toLocaleDateString('ar-EG')}</span><span class="chip ${st[p.status][1]}">${st[p.status][0]}</span></div>
+      <div class="muted" style="font-size:13px">${Object.entries(p.changes).map(([f, v]) => `${PF[f] || f}: ${esc(pfVal(f, p.before?.[f]))} ← <strong>${esc(pfVal(f, v))}</strong>`).join('<br>')}</div>
+      ${p.status === 'pending' ? `<button class="btn sec" style="min-height:34px" data-ppx="${p.id}">إلغاء الاقتراح</button>` : ''}</div>`).join('')}
+    <details><summary style="cursor:pointer;font-weight:600">تعديل جديد</summary><div class="stack" style="margin-top:10px">
+      ${spec.map(([f, t]) => pfInput(`${k}-${f}`, f, t, cur[f])).join('')}
+      <div><label for="${k}-note">رسالة ليه (اختياري)</label><input id="${k}-note" maxlength="300" placeholder="عدّلنا الميعاد زي ما اتفقنا"></div>
+      <button class="btn" data-ppnew="${kind}|${cur.id}|${userId}|${esc(waNum(phone) || '')}">ابعت التعديل للموافقة</button></div></details></section>`;
+}
+function xProposeBind(curs, after){
+  app.querySelectorAll('[data-ppx]').forEach(b => b.onclick = () => run(b, async () => { must(await sb.from('change_proposals').update({ status:'cancelled' }).eq('id', b.dataset.ppx)); after(); }));
+  app.querySelectorAll('[data-ppnew]').forEach(b => b.onclick = () => run(b, async () => {
+    const [kind, id, uid, ph] = b.dataset.ppnew.split('|'), cur = curs[kind + id], k = `pp-${kind}-${id}`;
+    const ch = {}, before = {};
+    PSPEC[kind](cur).forEach(([f, t]) => {
+      const raw = $(`${k}-${f}`).value.trim();
+      let v = t === 'list' ? csv(raw) : t === 'number' ? (raw === '' ? null : Number(raw)) : raw === '' ? null : raw;
+      const old = Array.isArray(cur[f]) ? cur[f] : /_time$/.test(f) && cur[f] ? String(cur[f]).slice(0, 5) : cur[f] ?? null;
+      if (JSON.stringify(v) !== JSON.stringify(t === 'number' && old != null ? Number(old) : old)) { ch[f] = v; before[f] = cur[f] ?? null; }
+    });
+    if (!Object.keys(ch).length) throw new Error('مفيش أي تغيير');
+    must(await sb.from('change_proposals').insert({ user_id:uid, target_kind:kind, target_id:id, changes:ch, before, note:$(`${k}-note`).value.trim() || null }));
+    toast('التعديل اتبعت، هيتطبّق لما يوافق');
+    if (ph) window.open(waHref(ph, `أهلًا يا دكتور، معاك إدارة DentaCore Shift 👋\nجهّزنالك تعديل في ${PK[kind]}:\n${Object.entries(ch).map(([f, v]) => `• ${PF[f]}: ${pfVal(f, v)}`).join('\n')}\n\nلو موافق، ادخل هنا ودوس «موافق»:\n${location.origin}${location.pathname}#/proposals`), '_blank', 'noopener');
+    after();
+  }));
+}
+
+/* عند صاحب الحساب */
+async function myProposals(){ return (await sb.from('change_proposals').select('*').eq('status', 'pending').order('created_at')).data || []; }
+async function proposalCards(list){
+  const shIds = list.filter(p => p.target_kind === 'shift').map(p => p.target_id);
+  const sh = shIds.length ? Object.fromEntries(must(await sb.from('shifts').select('id, shift_date, start_time, end_time').in('id', shIds)).map(x => [x.id, x])) : {};
+  return list.map(p => { const s = sh[p.target_id];
+    return `<div class="notice stack" style="border-color:var(--gold)">
+      <strong>تعديل من إدارة DentaCore Shift: ${PK[p.target_kind]}${s ? ` يوم ${dateAr(s.shift_date)} ${timeAr(s.start_time)}` : ''}</strong>
+      ${p.note ? `<div>${esc(p.note)}</div>` : ''}
+      <div style="font-size:14px">${Object.entries(p.changes).map(([f, v]) => `${PF[f] || esc(f)}: <span class="muted">${esc(pfVal(f, p.before?.[f]))}</span> ← <strong>${esc(pfVal(f, v))}</strong>`).join('<br>')}</div>
+      <div class="row"><button class="btn" style="min-height:38px" data-ppok="${p.id}">موافق</button><button class="btn sec" style="min-height:38px" data-ppno="${p.id}">مش موافق</button></div></div>`; }).join('');
+}
+const proposalBind = after => {
+  app.querySelectorAll('[data-ppok]').forEach(b => b.onclick = () => run(b, async () => { must(await sb.rpc('decide_proposal', { p_id:b.dataset.ppok, p_ok:true })); toast('التعديل اتطبّق'); after(); }));
+  app.querySelectorAll('[data-ppno]').forEach(b => b.onclick = () => run(b, async () => { must(await sb.rpc('decide_proposal', { p_id:b.dataset.ppno, p_ok:false })); toast('تمام، مفيش حاجة اتغيّرت'); after(); }));
+};
+async function viewProposals(){
+  shell('<div class="spin">جاري التحميل…</div>', '');
+  const list = await myProposals();
+  app.querySelector('main').innerHTML = `<h1>تعديلات مستنية موافقتك</h1>${list.length ? await proposalCards(list) : '<div class="card muted">مفيش تعديلات مستنية موافقتك دلوقتي.</div>'}`;
+  proposalBind(viewProposals);
 }
 
 async function viewXShifts(){
@@ -1423,12 +1503,13 @@ async function viewXShift(id){
     <section class="card"><h2>الشيفت يشمل</h2><div class="row">${inc.map(t => `<span class="chip">${esc(t)}</span>`).join('') || '<span class="muted">مش محدد</span>'}</div>
       ${s.notes ? `<p class="muted">${esc(s.notes)}</p>` : ''}</section>
     <section class="card stack"><h2>السعر</h2><div class="price">${priceText(s)}</div><div class="muted">${modeText(s)}</div></section>
+    ${s.status === 'open' ? await xPropose('shift', s, c.owner_id, ct[c.owner_id]?.phone) : ''}
     <h2>الحجوزات (${bk.length})</h2>
     ${bk.map(b => `<div class="card stack"><div class="between"><a href="#/x/doctor/${b.doctor_id}"><strong>د. ${esc(n[b.doctor_id]?.full_name || '')}</strong></a>${chip(b.status)}</div>
       <div class="muted">${xRate(rt[b.doctor_id])} · المدفوع مقدم ${money(b.amount_due)}${b.platform_fee != null ? ` · عمولتنا ${money(b.platform_fee)}` : ''}</div>
       <div class="muted">رقم العملية: <span dir="ltr">${esc(b.pay_ref || '—')}</span> · اللوكيشن ${b.location_sent ? 'اتبعت ✓' : 'لسه'}</div>
       <div class="row">${xWa(ct[b.doctor_id]?.phone)}${xDoc(b.proof_path, 'صورة التحويل')}</div></div>`).join('') || '<div class="card muted">مفيش حجوزات على الشيفت ده.</div>'}`;
-  xBind();
+  xBind(); xProposeBind({ ['shift' + s.id]:s }, () => viewXShift(id));
 }
 
 async function viewXClinics(){
@@ -1463,7 +1544,7 @@ async function viewXClinic(id){
     sb.from('clinic_private').select('*').eq('clinic_id', id).maybeSingle(),
     sb.from('shifts').select('*, bookings(id, doctor_id, status, amount_due, platform_fee)').eq('clinic_id', id).order('shift_date', { ascending:false }).limit(60),
     sb.from('reviews').select('*').eq('target_id', c.owner_id).order('created_at', { ascending:false }),
-    sb.from('rentals').select('id, title, monthly_rent, status, photo_paths').eq('owner_id', c.owner_id)]);
+    sb.from('rentals').select('id, title, area, monthly_rent, status, photo_paths, features, description').eq('owner_id', c.owner_id)]);
   const p = priv.data || {}, shifts = must(sh), rv = must(revs), rn = rents.data || [];
   const docIds = shifts.flatMap(s => (s.bookings || []).map(b => b.doctor_id));
   const n = await xNames([c.owner_id, ...docIds, ...rv.map(r => r.author_id)]), ct = await xContacts([c.owner_id]);
@@ -1490,11 +1571,14 @@ async function viewXClinic(id){
       <div class="muted">${priceText(s)} · ${modeText(s)}</div>
       ${b ? `<div class="muted">حجزه: د. ${esc(n[b.doctor_id]?.full_name || '')} · ${esc((statusLabel[b.status] || [b.status])[0])}</div>` : ''}</a>`; }).join('') || '<div class="card muted">لسه مانزّلتش شيفتات.</div>'}
     ${rn.length ? `<h2>إيجار سنوي (${rn.length})</h2>${rn.map(r => `<div class="card stack"><div class="between"><span>${esc(r.title)} · ${money(r.monthly_rent)} في الشهر</span>${chip(r.status)}</div>${xPhotos(r.photo_paths, 'r' + r.id)}</div>`).join('')}` : ''}
+    ${await xPropose('clinic', { ...c, address:p.address, map_link:p.map_link }, c.owner_id, ct[c.owner_id]?.phone)}
+    ${(await Promise.all(rn.map(r => xPropose('rental', r, c.owner_id, ct[c.owner_id]?.phone)))).join('')}
     ${await xReqBox('clinic', c.id, c.owner_id, ct[c.owner_id]?.phone, 'بيانات العيادة وصورها')}
     ${(await Promise.all(rn.map(r => xReqBox('rental', r.id, c.owner_id, ct[c.owner_id]?.phone, 'إعلان «' + r.title + '»')))).join('')}
     <h2>التقييمات (${rv.length})</h2>
     ${rv.map(r => `<div class="card stack"><div class="between"><span>د. ${esc(n[r.author_id]?.full_name || '')}</span><span>${'⭐'.repeat(r.rating)}</span></div>${r.comment ? `<div class="muted">${esc(r.comment)}</div>` : ''}</div>`).join('') || '<div class="card muted">لسه مفيش تقييمات.</div>'}`;
   xBind(); xReqBind(() => viewXClinic(id));
+  xProposeBind({ ['clinic' + c.id]:{ ...c, address:p.address, map_link:p.map_link }, ...Object.fromEntries(rn.map(r => ['rental' + r.id, r])) }, () => viewXClinic(id));
   xPhotoBind({ c:{ table:'clinics', col:'photo_paths', id:c.id, paths:c.photo_paths || [] }, ...Object.fromEntries(rn.map(r => ['r' + r.id, { table:'rentals', col:'photo_paths', id:r.id, paths:r.photo_paths || [] }])) }, () => viewXClinic(id));
 }
 
@@ -1549,6 +1633,7 @@ async function viewXDoctor(id){
       <div class="muted" dir="ltr" style="text-align:right">${esc(ct[id]?.phone || 'مفيش رقم')}</div>
       <div class="row">${xWa(ct[id]?.phone)}${xDoc(d.card_path, 'الكارنيه')}${xDoc(d.cert_path, 'الشهادة')}</div></section>
     ${d.case_paths?.length ? `<section class="card stack"><h2>صور الحالات</h2>${xPhotos(d.case_paths, 'd')}</section>` : ''}
+    ${await xPropose('doctor', d, id, ct[id]?.phone)}
     ${await xReqBox('doctor', id, id, ct[id]?.phone, 'ملف الطبيب')}
     <h2>الحجوزات (${bk.length})</h2>
     ${bk.map(b => { const s = b.shifts || {}; return `<div class="card stack">
@@ -1559,7 +1644,7 @@ async function viewXDoctor(id){
     ${hs.length ? `<h2>التعامل المباشر (${hs.length})</h2>${hs.map(h => `<div class="card between"><span>${esc(cn[h.clinic_id] || 'عيادة')} · ${money(h.amount_due)}</span>${chip(h.status)}</div>`).join('')}` : ''}
     <h2>التقييمات (${rv.length})</h2>
     ${rv.map(r => `<div class="card stack"><div class="between"><span>${esc(n[r.author_id]?.full_name || '')}</span><span>${'⭐'.repeat(r.rating)}</span></div>${r.comment ? `<div class="muted">${esc(r.comment)}</div>` : ''}</div>`).join('') || '<div class="card muted">لسه مفيش تقييمات.</div>'}`;
-  xBind(); xReqBind(() => viewXDoctor(id));
+  xBind(); xReqBind(() => viewXDoctor(id)); xProposeBind({ ['doctor' + id]:d }, () => viewXDoctor(id));
   xPhotoBind({ d:{ table:'doctors', col:'case_paths', id, paths:d.case_paths || [] } }, () => viewXDoctor(id));
 }
 
@@ -1767,6 +1852,7 @@ async function route(){
   if (!S.session) return viewAuth(p1 === 'signup' ? 'signup' : 'login');
   if (!S.me) { try { await loadMe(); } catch(e) { toast(errMsg(e)); return; } }
   const r = S.me.role;
+  if (p1 === 'proposals') return await viewProposals();
   try {
     if (r === 'doctor') {
       if (p1 === 'shift' && p2) return await viewShift(p2);
@@ -1801,7 +1887,7 @@ async function route(){
     }
   } catch(e) { toast(errMsg(e)); console.error(e); }
 }
-const ER_PAGES = ['#/', '#/clinic', '#/clinic/edit', '#/clinic/rentals', '#/profile', '#/shifts'];
+const ER_PAGES = ['#/', '#/clinic', '#/clinic/new', '#/clinic/edit', '#/clinic/rentals', '#/profile', '#/shifts'];
 const routeER = async () => { await route(); const h = location.hash || '#/'; if (S.session && ER_PAGES.includes(h)) erShow(() => routeER()); };
 window.addEventListener('hashchange', routeER);
 document.addEventListener('click', e => { const c = e.target.closest('[data-copy]'); if (!c) return;
